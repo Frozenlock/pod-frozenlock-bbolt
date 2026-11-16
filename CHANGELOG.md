@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.1.4]
+
+- `set-field` upserts one field of an envelope: it replaces the field when it
+  is there and appends it when it is not. `put-field` errors on a missing
+  field, so the adapter had to read, decode, re-encode and rewrite the whole
+  document to add one. Returns `[status payload]` - `ok`, `added`, `nodoc`,
+  `plain` (with the document as the payload, so the caller need not fetch it
+  again) or `full` (the header's uint16 limits would be exceeded).
+- `delete-field` removes one field of an envelope in place, the mirror of
+  `set-field`. Returns `ok`, `missing`, `nodoc` or `plain`.
+- `plainKeyForm` derives the in-map form for number, boolean and nil keys, so
+  a projection on such a key no longer drops the field. The empty-string key
+  was also missed: the length test was `>` where it needed `>=`.
+- A key with no in-map form now makes the plain projection fall back to the
+  whole document instead of silently dropping the field.
+
 ## [0.1.3]
 
 - `commit` of an id the pod does not know is an error instead of a silent

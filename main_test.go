@@ -266,15 +266,15 @@ func TestProjectPlainJSONMatchesUnmarshal(t *testing.T) {
 			map[string]string{`["~#'","~:deep"]`: `["^ ","a",["^ ","b",["^ ","c",[1,["^ ","d","}"]]]]]`}},
 		{`["^ ","~:unicode","héllo 世界 🎉"]`,
 			map[string]string{`["~#'","~:unicode"]`: `"héllo 世界 🎉"`}},
-		// A string key: the adapter sends the JSON string, the map holds the
+		// A string key: the adapter sends the tagged form, the map holds the
 		// bare text.
-		{`["^ ","id","u1","~:n",7]`, map[string]string{`"id"`: `"u1"`, `["~#'","~:n"]`: `7`}},
+		{`["^ ","id","u1","~:n",7]`, map[string]string{`["~#'","id"]`: `"u1"`, `["~#'","~:n"]`: `7`}},
 	}
 	wants := []string{
 		`["~#'","~:id"]`, `["~#'","~:n"]`, `["~#'","~:s"]`, `["~#'","~:tags"]`,
 		`["~#'","~:address"]`, `["~#'","~:empty"]`, `["~#'","~:earr"]`,
 		`["~#'","~:unicode"]`, `["~#'","~:b"]`, `["~#'","~:z"]`,
-		`["~#'","~:deep"]`, `["~#'","~:missing"]`, `"id"`,
+		`["~#'","~:deep"]`, `["~#'","~:missing"]`, `["~#'","id"]`,
 	}
 	_, plain := projectKeys(wants)
 	wanted := map[string]bool{}
@@ -546,5 +546,233 @@ func TestFinishBeforeBeginLeavesNoTransaction(t *testing.T) {
 	}
 	if _, err := p.finish([]interface{}{tx}, true); err != nil {
 		t.Fatalf("commit: %v", err)
+	}
+}
+
+// setField must append a field that is not there and replace one that is,
+// without the caller having to know which - that is the whole point of it
+// over put-field.
+func TestSetFieldUpserts(t *testing.T) {
+	dir := t.TempDir()
+	p := newPod()
+	h, err := p.open([]interface{}{dir + "/setfield.db"})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _, _ = p.close([]interface{}{h}) }()
+
+	tx, err := p.begin([]interface{}{h}, true)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _, _ = p.finish([]interface{}{tx}, false) }()
+
+	env := envelopeFor(t, [][2]string{{"a", `"one"`}, {"b", `"two"`}})
+	if _, err := p.put([]interface{}{tx, "t", "k1", string(env)}); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	status := func(args ...interface{}) string {
+		t.Helper()
+		r, err := p.setField(args)
+		if err != nil {
+			t.Fatalf("set-field: %v", err)
+		}
+		return r.([]interface{})[0].(string)
+	}
+
+	if got := status(tx, "t", "k1", "a", `"ONE"`); got != "ok" {
+		t.Errorf("replace: got %q, want ok", got)
+	}
+	if got := status(tx, "t", "k1", "c", `"three"`); got != "added" {
+		t.Errorf("append: got %q, want added", got)
+	}
+	if got := status(tx, "t", "nope", "a", `"x"`); got != "nodoc" {
+		t.Errorf("missing document: got %q, want nodoc", got)
+	}
+	if got := status(tx, "t", "k1", "a", `"again"`); got != "ok" {
+		t.Errorf("replace after append: got %q, want ok", got)
+	}
+
+	// The appended field must be readable, and the replaced one must hold the
+	// new value - a status is not evidence.
+	for _, want := range [][2]string{{"a", `"again"`}, {"b", `"two"`}, {"c", `"three"`}} {
+		r, err := p.getPath([]interface{}{tx, "t", "k1", want[0]})
+		if err != nil {
+			t.Fatalf("get-path %s: %v", want[0], err)
+		}
+		got := r.([]interface{})
+		if got[0] != "field" || got[1] != want[1] {
+			t.Errorf("field %s: got %v, want [field %s]", want[0], got, want[1])
+		}
+	}
+}
+
+// A plain document is not an envelope, so set-field cannot splice it. It must
+// hand the value back rather than make the caller fetch it again.
+func TestSetFieldReturnsThePlainDocument(t *testing.T) {
+	dir := t.TempDir()
+	p := newPod()
+	h, err := p.open([]interface{}{dir + "/setfield-plain.db"})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _, _ = p.close([]interface{}{h}) }()
+
+	tx, err := p.begin([]interface{}{h}, true)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _, _ = p.finish([]interface{}{tx}, false) }()
+
+	plain := `["^ ","~:a","one"]`
+	if _, err := p.put([]interface{}{tx, "t", "k1", plain}); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	r, err := p.setField([]interface{}{tx, "t", "k1", "b", `"two"`})
+	if err != nil {
+		t.Fatalf("set-field: %v", err)
+	}
+	got := r.([]interface{})
+	if got[0] != "plain" {
+		t.Fatalf("status: got %v, want plain", got[0])
+	}
+	if got[1] != plain {
+		t.Errorf("payload: got %q, want the document %q", got[1], plain)
+	}
+}
+
+// The header stores the field count as a uint16, so an append that would cross
+// 65535 must be reported, not thrown - the caller falls back to a plain write.
+func TestSetFieldReportsAFullEnvelope(t *testing.T) {
+	dir := t.TempDir()
+	p := newPod()
+	h, err := p.open([]interface{}{dir + "/setfield-full.db"})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _, _ = p.close([]interface{}{h}) }()
+
+	tx, err := p.begin([]interface{}{h}, true)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _, _ = p.finish([]interface{}{tx}, false) }()
+
+	fields := make([][2]string, 0xFFFF)
+	for i := range fields {
+		fields[i] = [2]string{fmt.Sprintf("f%05d", i), `1`}
+	}
+	if _, err := p.put([]interface{}{tx, "t", "k1", string(envelopeFor(t, fields))}); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	r, err := p.setField([]interface{}{tx, "t", "k1", "overflow", `1`})
+	if err != nil {
+		t.Fatalf("set-field: %v", err)
+	}
+	if got := r.([]interface{})[0]; got != "full" {
+		t.Errorf("append past the limit: got %v, want full", got)
+	}
+	// A replace does not change the count, so it must still work.
+	r, err = p.setField([]interface{}{tx, "t", "k1", "f00000", `2`})
+	if err != nil {
+		t.Fatalf("set-field replace: %v", err)
+	}
+	if got := r.([]interface{})[0]; got != "ok" {
+		t.Errorf("replace at the limit: got %v, want ok", got)
+	}
+}
+
+func TestDeleteField(t *testing.T) {
+	dir := t.TempDir()
+	p := newPod()
+	h, err := p.open([]interface{}{dir + "/deletefield.db"})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _, _ = p.close([]interface{}{h}) }()
+
+	tx, err := p.begin([]interface{}{h}, true)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _, _ = p.finish([]interface{}{tx}, false) }()
+
+	env := envelopeFor(t, [][2]string{{"a", `"one"`}, {"b", `"two"`}, {"c", `"three"`}})
+	if _, err := p.put([]interface{}{tx, "t", "k1", string(env)}); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+
+	status := func(args ...interface{}) string {
+		t.Helper()
+		r, err := p.deleteField(args)
+		if err != nil {
+			t.Fatalf("delete-field: %v", err)
+		}
+		return r.([]interface{})[0].(string)
+	}
+
+	if got := status(tx, "t", "k1", "b"); got != "ok" {
+		t.Errorf("delete: got %q, want ok", got)
+	}
+	if got := status(tx, "t", "k1", "b"); got != "missing" {
+		t.Errorf("delete twice: got %q, want missing", got)
+	}
+	if got := status(tx, "t", "nope", "a"); got != "nodoc" {
+		t.Errorf("missing document: got %q, want nodoc", got)
+	}
+
+	// The neighbours must survive, and the removed one must be gone.
+	for _, want := range [][2]string{{"a", `"one"`}, {"c", `"three"`}} {
+		r, err := p.getPath([]interface{}{tx, "t", "k1", want[0]})
+		if err != nil {
+			t.Fatalf("get-path %s: %v", want[0], err)
+		}
+		if got := r.([]interface{}); got[0] != "field" || got[1] != want[1] {
+			t.Errorf("field %s: got %v, want [field %s]", want[0], got, want[1])
+		}
+	}
+	r, err := p.getPath([]interface{}{tx, "t", "k1", "b"})
+	if err != nil {
+		t.Fatalf("get-path b: %v", err)
+	}
+	if got := r.([]interface{})[0]; got != "missing" {
+		t.Errorf("deleted field: got %v, want missing", got)
+	}
+}
+
+// plainKeyForm must derive the in-map form for every key transit can write,
+// and report nil for anything it cannot - a wrong form silently drops the
+// field from a projection.
+func TestPlainKeyForm(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{`["~#'","~:id"]`, "~:id"},
+		{`["~#'","~$sym"]`, "~$sym"},
+		{`["~#'","id"]`, "id"},
+		{`["~#'",""]`, ""}, // exactly two quotes: the empty string key
+		{`["~#'","~n1"]`, "~n1"},
+		{`["~#'","~f1.0"]`, "~f1.0"},
+		{`["~#'",1]`, "~i1"},
+		{`["~#'",-7]`, "~i-7"},
+		{`["~#'",1.5]`, "~d1.5"},
+		{`["~#'",1.0E21]`, "~d1.0E21"},
+		{`["~#'",1.0E-5]`, "~d1.0E-5"},
+		{`["~#'",-0.0]`, "~d-0.0"},
+		{`["~#'",true]`, "~?t"},
+		{`["~#'",false]`, "~?f"},
+		{`["~#'",null]`, "~_"},
+	}
+	for _, c := range cases {
+		got := plainKeyForm([]byte(c.in))
+		if got == nil {
+			t.Errorf("plainKeyForm(%s): got nil, want %q", c.in, c.want)
+			continue
+		}
+		if string(got) != c.want {
+			t.Errorf("plainKeyForm(%s): got %q, want %q", c.in, got, c.want)
+		}
+	}
+	if got := plainKeyForm([]byte(`nonsense`)); got != nil {
+		t.Errorf("plainKeyForm(nonsense): got %q, want nil", got)
 	}
 }

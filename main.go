@@ -30,7 +30,7 @@ const ns = "pod.frozenlock.bbolt"
 // version is the pod's own version, reported by the `version` var so a client
 // can check what it is talking to at run time. It is kept in step with the git
 // tag and the pod-registry manifest by the release script.
-const version = "0.1.3"
+const version = "0.1.4"
 
 // Bulk-load page fill. bbolt splits a page when it is half full by default,
 // which for a sequential load means every page is written twice and the file
@@ -45,7 +45,7 @@ var vars = []string{
 	"version",
 	"open", "close",
 	"begin", "begin-read", "commit", "rollback",
-	"get", "get-many", "get-path", "get-paths", "raw-size", "put-field", "put", "put-doc", "put-doc-many", "put-many", "delete", "delete-many",
+	"get", "get-many", "get-path", "get-paths", "raw-size", "put-field", "set-field", "delete-field", "put", "put-doc", "put-doc-many", "put-many", "delete", "delete-many",
 	"scan", "scan-paths", "buckets", "create-bucket", "delete-bucket", "count", "stats", "compact",
 }
 
@@ -878,6 +878,150 @@ func (p *pod) putField(args []interface{}) (interface{}, error) {
 	return nil, putKey(b, []byte(key), env)
 }
 
+// setField upserts one field of an envelope in place. The other blobs are
+// copied as-is (already compressed), so writing a small field of a multi-MB
+// document costs one small read and one small compression.
+//
+// Unlike put-field it does not need the caller to know whether the field is
+// already there: appending is the same walk with one extra entry.
+//
+//	args: tx bucket key field-key blob
+//
+// Returns [status payload]:
+//
+//	"ok"     replaced an existing field
+//	"added"  appended a new field
+//	"nodoc"  no such document, or no such bucket
+//	"plain"  the document is not an envelope; payload is the whole value
+//	"full"   appending would exceed the header's uint16 limits
+func (p *pod) setField(args []interface{}) (interface{}, error) {
+	id := str(args, 0)
+	tx, err := p.tx(id)
+	if err != nil {
+		return nil, err
+	}
+	b := tx.Bucket([]byte(str(args, 1)))
+	if b == nil {
+		return []interface{}{"nodoc", ""}, nil
+	}
+	key := str(args, 2)
+	v := b.Get([]byte(key))
+	if v == nil {
+		return []interface{}{"nodoc", ""}, nil
+	}
+	fields, body, ok := envelopeOf(v)
+	if !ok {
+		return []interface{}{"plain", string(v)}, nil
+	}
+	want := str(args, 3)
+	blob := []byte(str(args, 4))
+	orig := len(blob)
+	c, flags, ok := compressField(blob)
+	if ok {
+		blob = c
+	}
+
+	var out bytes.Buffer
+	found := false
+	for i := range fields {
+		f := &fields[i]
+		src := body[f.off : f.off+f.length]
+		if f.key == want {
+			src = blob
+			f.length = uint32(len(blob))
+			f.origLen = uint32(orig)
+			f.flags = flags
+			found = true
+		}
+		f.off = uint32(out.Len())
+		out.Write(src)
+	}
+	if !found {
+		// The header stores the field count and each key length as uint16.
+		// Checked here rather than left to buildEnvelope, so the caller gets a
+		// status it can fall back from instead of an error.
+		if len(fields) >= 0xFFFF || len(want) > 0xFFFF {
+			return []interface{}{"full", ""}, nil
+		}
+		fields = append(fields, envField{
+			key:     want,
+			off:     uint32(out.Len()),
+			length:  uint32(len(blob)),
+			origLen: uint32(orig),
+			flags:   flags,
+		})
+		out.Write(blob)
+	}
+	env, err := buildEnvelope(fields, out.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	p.markDirty(id)
+	if err := putKey(b, []byte(key), env); err != nil {
+		return nil, err
+	}
+	if found {
+		return []interface{}{"ok", ""}, nil
+	}
+	return []interface{}{"added", ""}, nil
+}
+
+// deleteField removes one field from an envelope in place, copying the other
+// blobs as-is.
+//
+//	args: tx bucket key field-key
+//
+// Returns [status payload] with the same statuses as set-field, plus "missing"
+// when the document has no such field.
+func (p *pod) deleteField(args []interface{}) (interface{}, error) {
+	id := str(args, 0)
+	tx, err := p.tx(id)
+	if err != nil {
+		return nil, err
+	}
+	b := tx.Bucket([]byte(str(args, 1)))
+	if b == nil {
+		return []interface{}{"nodoc", ""}, nil
+	}
+	key := str(args, 2)
+	v := b.Get([]byte(key))
+	if v == nil {
+		return []interface{}{"nodoc", ""}, nil
+	}
+	fields, body, ok := envelopeOf(v)
+	if !ok {
+		return []interface{}{"plain", string(v)}, nil
+	}
+	want := str(args, 3)
+
+	var out bytes.Buffer
+	kept := make([]envField, 0, len(fields))
+	found := false
+	for i := range fields {
+		f := fields[i]
+		if f.key == want {
+			found = true
+			continue
+		}
+		src := body[f.off : f.off+f.length]
+		f.off = uint32(out.Len())
+		out.Write(src)
+		kept = append(kept, f)
+	}
+	if !found {
+		return []interface{}{"missing", ""}, nil
+	}
+	env, err := buildEnvelope(kept, out.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	p.markDirty(id)
+	if err := putKey(b, []byte(key), env); err != nil {
+		return nil, err
+	}
+	return []interface{}{"ok", ""}, nil
+}
+
 // getPath returns one field of a document without touching the rest.
 //
 //	args: tx bucket key field-key
@@ -1296,18 +1440,51 @@ func projectKeys(wants []string) (env [][]byte, plain [][]byte) {
 }
 
 // plainKeyForm turns a key as the adapter encodes it into the form transit
-// uses INSIDE a map. The adapter sends `(encode k)`: a keyword becomes the
-// tagged value ["~#'","~:id"], a string becomes the JSON string "id". Inside
-// a transit map the key is the bare text - "~:id" or "id".
+// uses INSIDE a map. The adapter sends `(encode k)`, which is always the
+// tagged form ["~#'",v]; inside a transit map the key is the bare text:
+//
+//	["~#'","~:id"]   -> "~:id"    keyword
+//	["~#'","~$sym"]  -> "~$sym"   symbol
+//	["~#'","id"]     -> "id"      string
+//	["~#'","~n1"]    -> "~n1"     big integer
+//	["~#'","~f1.0"]  -> "~f1.0"   big decimal
+//	["~#'",1]        -> "~i1"     integer
+//	["~#'",1.5]      -> "~d1.5"   double
+//	["~#'",true]     -> "~?t"     boolean
+//	["~#'",false]    -> "~?f"
+//	["~#'",null]     -> "~_"      nil
+//
+// Returns nil when the key has no in-map form, so the caller can send the
+// document whole instead of silently dropping the field.
 func plainKeyForm(w []byte) []byte {
-	const tagged = `["~#'","`
-	if len(w) > len(tagged)+2 && bytes.HasPrefix(w, []byte(tagged)) && bytes.HasSuffix(w, []byte(`"]`)) {
-		return w[len(tagged) : len(w)-2]
+	const tagged = `["~#'",`
+	if len(w) <= len(tagged)+1 || !bytes.HasPrefix(w, []byte(tagged)) || !bytes.HasSuffix(w, []byte(`]`)) {
+		return nil
 	}
-	if len(w) >= 2 && w[0] == '"' && w[len(w)-1] == '"' {
-		return w[1 : len(w)-1]
+	inner := w[len(tagged) : len(w)-1]
+	// A quoted inner value is already the in-map text. The length test is
+	// `>= 2`, not `> 2`: the empty string key is exactly two quote characters.
+	if len(inner) >= 2 && inner[0] == '"' && inner[len(inner)-1] == '"' {
+		return inner[1 : len(inner)-1]
 	}
-	return w
+	switch string(inner) {
+	case "true":
+		return []byte("~?t")
+	case "false":
+		return []byte("~?f")
+	case "null":
+		return []byte("~_")
+	}
+	// A number. Transit tags integers with ~i and doubles with ~d; the text is
+	// Jackson's, and the adapter's writer produces the same text for the same
+	// value - so the in-map key is the tag plus this text verbatim.
+	if len(inner) > 0 && (inner[0] == '-' || (inner[0] >= '0' && inner[0] <= '9')) {
+		if bytes.ContainsAny(inner, ".eE") {
+			return append([]byte("~d"), inner...)
+		}
+		return append([]byte("~i"), inner...)
+	}
+	return nil
 }
 
 // scanTransitMap walks a transit :json map, which is the ARRAY
@@ -1398,6 +1575,13 @@ func projectPlainJSON(dst, v []byte, wants []string, wantB [][]byte) ([]byte, bo
 	// '{', the :json-verbose shape, so it never fired on a real document.
 	if len(v) == 0 || v[0] != '[' {
 		return dst, false
+	}
+	// A key with no in-map form cannot be matched, and skipping it would
+	// silently lose the field - so send the document whole instead.
+	for _, w := range wantB {
+		if w == nil {
+			return dst, false
+		}
 	}
 	dst = append(dst, `["fields",[`...)
 	first := true
@@ -1851,6 +2035,10 @@ func (p *pod) invoke(name string, args []interface{}) (interface{}, error) {
 		return p.putDoc(args)
 	case "put-field":
 		return p.putField(args)
+	case "set-field":
+		return p.setField(args)
+	case "delete-field":
+		return p.deleteField(args)
 	case "put-doc-many":
 		return p.putDocMany(args)
 	case "put":
