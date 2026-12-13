@@ -47,6 +47,7 @@ const (
 	defaultPageSize  = 8192
 	defaultAllocSize = 1024 * 1024
 	compactAllocSize = 64 * 1024
+	compactTxMaxSize = 64 * 1024 * 1024
 	bulkFillPercent  = 0.9
 	bulkFillMin      = 32
 )
@@ -2093,7 +2094,10 @@ func (p *pod) compact(args []interface{}) (interface{}, error) {
 	// fsyncing intermediate work; we sync once explicitly before the swap.
 	dst.AllocSize = compactAllocSize
 	dst.NoSync = true
-	if err := bolt.Compact(dst, db, 0); err != nil {
+	// Bound each compaction commit to compactTxMaxSize (64 MiB) so multi-GB
+	// databases compact incrementally instead of buffering the entire DB in RAM.
+	// dst.NoSync is true until the final Sync, so intermediate commits don't fsync.
+	if err := bolt.Compact(dst, db, compactTxMaxSize); err != nil {
 		_ = dst.Close()
 		_ = os.Remove(tmp)
 		return nil, err
