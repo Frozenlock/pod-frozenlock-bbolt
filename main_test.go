@@ -427,7 +427,7 @@ func TestCompactionKeepsConcurrentWrites(t *testing.T) {
 	}
 	blob := string(bytes.Repeat([]byte("x"), 200))
 	for i := 0; i < 20000; i++ {
-		if _, err := p.put([]interface{}{tx, "bulk", fmt.Sprintf("k%06d", i), blob}); err != nil {
+		if _, err := p.invoke("put", []interface{}{tx, "bulk", fmt.Sprintf("k%06d", i), blob}); err != nil {
 			t.Fatalf("put: %v", err)
 		}
 	}
@@ -447,7 +447,7 @@ func TestCompactionKeepsConcurrentWrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin during compaction: %v", err)
 	}
-	if _, err := p.put([]interface{}{tx, "kv", "during", "kept"}); err != nil {
+	if _, err := p.invoke("put", []interface{}{tx, "kv", "during", "kept"}); err != nil {
 		t.Fatalf("put during compaction: %v", err)
 	}
 	if _, err := p.finish([]interface{}{tx}, true); err != nil {
@@ -464,7 +464,7 @@ func TestCompactionKeepsConcurrentWrites(t *testing.T) {
 	}
 	defer func() { _, _ = p.finish([]interface{}{tx}, false) }()
 
-	got, err := p.get([]interface{}{tx, "kv", "during"})
+	got, err := p.invoke("get", []interface{}{tx, "kv", "during"})
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
@@ -491,7 +491,7 @@ func TestFinishBeforeBeginLeavesNoTransaction(t *testing.T) {
 	id := fmt.Sprintf("%s:1", h)
 	done := make(chan error, 1)
 	go func() {
-		_, err := p.tx(id)
+		_, err := p.invoke("count", []interface{}{id, "b"})
 		done <- err
 	}()
 
@@ -499,9 +499,10 @@ func TestFinishBeforeBeginLeavesNoTransaction(t *testing.T) {
 	pending := false
 	for i := 0; i < 2000; i++ {
 		p.mu.Lock()
-		n := p.begins[id]
+		r := p.txs[id]
+		pendingStart := r != nil && !r.started
 		p.mu.Unlock()
-		if n > 0 {
+		if pendingStart {
 			pending = true
 			break
 		}
@@ -536,7 +537,7 @@ func TestFinishBeforeBeginLeavesNoTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin after the tombstone: %v", err)
 	}
-	if _, err := p.put([]interface{}{tx, "b", "k", "v"}); err != nil {
+	if _, err := p.invoke("put", []interface{}{tx, "b", "k", "v"}); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 	if _, err := p.finish([]interface{}{tx}, true); err != nil {
@@ -563,13 +564,13 @@ func TestSetFieldUpserts(t *testing.T) {
 	defer func() { _, _ = p.finish([]interface{}{tx}, false) }()
 
 	env := envelopeFor(t, [][2]string{{"a", `"one"`}, {"b", `"two"`}})
-	if _, err := p.put([]interface{}{tx, "t", "k1", string(env)}); err != nil {
+	if _, err := putStored(t, p, tx, "k1", env); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 
 	status := func(args ...interface{}) string {
 		t.Helper()
-		r, err := p.setField(args)
+		r, err := p.invoke("set-field", args)
 		if err != nil {
 			t.Fatalf("set-field: %v", err)
 		}
@@ -592,7 +593,7 @@ func TestSetFieldUpserts(t *testing.T) {
 	// The appended field must be readable, and the replaced one must hold the
 	// new value - a status is not evidence.
 	for _, want := range [][2]string{{"a", `"again"`}, {"b", `"two"`}, {"c", `"three"`}} {
-		r, err := p.getPath([]interface{}{tx, "t", "k1", want[0]})
+		r, err := p.invoke("get-path", []interface{}{tx, "t", "k1", want[0]})
 		if err != nil {
 			t.Fatalf("get-path %s: %v", want[0], err)
 		}
@@ -621,10 +622,10 @@ func TestSetFieldReturnsThePlainDocument(t *testing.T) {
 	defer func() { _, _ = p.finish([]interface{}{tx}, false) }()
 
 	plain := `["^ ","~:a","one"]`
-	if _, err := p.put([]interface{}{tx, "t", "k1", plain}); err != nil {
+	if _, err := p.invoke("put", []interface{}{tx, "t", "k1", plain}); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	r, err := p.setField([]interface{}{tx, "t", "k1", "b", `"two"`})
+	r, err := p.invoke("set-field", []interface{}{tx, "t", "k1", "b", `"two"`})
 	if err != nil {
 		t.Fatalf("set-field: %v", err)
 	}
@@ -658,10 +659,10 @@ func TestSetFieldReportsAFullEnvelope(t *testing.T) {
 	for i := range fields {
 		fields[i] = [2]string{fmt.Sprintf("f%05d", i), `1`}
 	}
-	if _, err := p.put([]interface{}{tx, "t", "k1", string(envelopeFor(t, fields))}); err != nil {
+	if _, err := putStored(t, p, tx, "k1", envelopeFor(t, fields)); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	r, err := p.setField([]interface{}{tx, "t", "k1", "overflow", `1`})
+	r, err := p.invoke("set-field", []interface{}{tx, "t", "k1", "overflow", `1`})
 	if err != nil {
 		t.Fatalf("set-field: %v", err)
 	}
@@ -669,7 +670,7 @@ func TestSetFieldReportsAFullEnvelope(t *testing.T) {
 		t.Errorf("append past the limit: got %v, want full", got)
 	}
 	// A replace does not change the count, so it must still work.
-	r, err = p.setField([]interface{}{tx, "t", "k1", "f00000", `2`})
+	r, err = p.invoke("set-field", []interface{}{tx, "t", "k1", "f00000", `2`})
 	if err != nil {
 		t.Fatalf("set-field replace: %v", err)
 	}
@@ -694,13 +695,13 @@ func TestDeleteField(t *testing.T) {
 	defer func() { _, _ = p.finish([]interface{}{tx}, false) }()
 
 	env := envelopeFor(t, [][2]string{{"a", `"one"`}, {"b", `"two"`}, {"c", `"three"`}})
-	if _, err := p.put([]interface{}{tx, "t", "k1", string(env)}); err != nil {
+	if _, err := putStored(t, p, tx, "k1", env); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 
 	status := func(args ...interface{}) string {
 		t.Helper()
-		r, err := p.deleteField(args)
+		r, err := p.invoke("delete-field", args)
 		if err != nil {
 			t.Fatalf("delete-field: %v", err)
 		}
@@ -719,7 +720,7 @@ func TestDeleteField(t *testing.T) {
 
 	// The neighbours must survive, and the removed one must be gone.
 	for _, want := range [][2]string{{"a", `"one"`}, {"c", `"three"`}} {
-		r, err := p.getPath([]interface{}{tx, "t", "k1", want[0]})
+		r, err := p.invoke("get-path", []interface{}{tx, "t", "k1", want[0]})
 		if err != nil {
 			t.Fatalf("get-path %s: %v", want[0], err)
 		}
@@ -727,7 +728,7 @@ func TestDeleteField(t *testing.T) {
 			t.Errorf("field %s: got %v, want [field %s]", want[0], got, want[1])
 		}
 	}
-	r, err := p.getPath([]interface{}{tx, "t", "k1", "b"})
+	r, err := p.invoke("get-path", []interface{}{tx, "t", "k1", "b"})
 	if err != nil {
 		t.Fatalf("get-path b: %v", err)
 	}
@@ -792,10 +793,10 @@ func TestPlainValueCompression(t *testing.T) {
 	// Compressible transit map under 2 KB -> stored as PBZ1.
 	plain := `["^ ","~:id","u1","~:email","alice@example.com","~:note","` +
 		string(bytes.Repeat([]byte("repeated text "), 30)) + `"]`
-	if _, err := p.put([]interface{}{tx, "t", "k1", plain}); err != nil {
+	if _, err := p.invoke("put", []interface{}{tx, "t", "k1", plain}); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	rawSz, err := p.rawSize([]interface{}{tx, "t", "k1"})
+	rawSz, err := p.invoke("raw-size", []interface{}{tx, "t", "k1"})
 	if err != nil {
 		t.Fatalf("rawSize: %v", err)
 	}
@@ -804,7 +805,7 @@ func TestPlainValueCompression(t *testing.T) {
 	}
 
 	// get returns decompressed doc.
-	gotRaw, err := p.get([]interface{}{tx, "t", "k1"})
+	gotRaw, err := p.invoke("get", []interface{}{tx, "t", "k1"})
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
@@ -817,7 +818,7 @@ func TestPlainValueCompression(t *testing.T) {
 	}
 
 	// getPaths projects the compressed plain doc cleanly.
-	projRaw, err := p.getPaths([]interface{}{tx, "t", "k1", []interface{}{`["~#'","~:email"]`}})
+	projRaw, err := p.invoke("get-paths", []interface{}{tx, "t", "k1", []interface{}{`["~#'","~:email"]`}})
 	if err != nil {
 		t.Fatalf("getPaths: %v", err)
 	}
@@ -827,7 +828,7 @@ func TestPlainValueCompression(t *testing.T) {
 	}
 
 	// setField on a compressed plain doc hands back the decompressed plain doc.
-	sf, err := p.setField([]interface{}{tx, "t", "k1", `["~#'","~:x"]`, "1"})
+	sf, err := p.invoke("set-field", []interface{}{tx, "t", "k1", `["~#'","~:x"]`, "1"})
 	if err != nil {
 		t.Fatalf("setField: %v", err)
 	}
@@ -837,10 +838,10 @@ func TestPlainValueCompression(t *testing.T) {
 
 	// Literal string starting with "PBZ1" round-trips unchanged.
 	lit := "PBZ1" + string(bytes.Repeat([]byte("literal-payload-"), 20))
-	if _, err := p.put([]interface{}{tx, "t", "lit", lit}); err != nil {
+	if _, err := p.invoke("put", []interface{}{tx, "t", "lit", lit}); err != nil {
 		t.Fatalf("put lit: %v", err)
 	}
-	litRaw, err := p.get([]interface{}{tx, "t", "lit"})
+	litRaw, err := p.invoke("get", []interface{}{tx, "t", "lit"})
 	if err != nil {
 		t.Fatalf("get lit: %v", err)
 	}
@@ -890,34 +891,34 @@ func TestEnvelopeV2SmallBlockAndTransitions(t *testing.T) {
 		t.Errorf("expected zstd small block, got codec %d", parsed.smallCodec)
 	}
 
-	if _, err := p.put([]interface{}{tx, "t", "k1", string(env)}); err != nil {
+	if _, err := putStored(t, p, tx, "k1", env); err != nil {
 		t.Fatalf("put: %v", err)
 	}
 
 	// Test all four size transitions via setField + deleteField:
 	// 1. small -> small
-	if _, err := p.setField([]interface{}{tx, "t", "k1", "~:a", `"updated-small"`}); err != nil {
+	if _, err := p.invoke("set-field", []interface{}{tx, "t", "k1", "~:a", `"updated-small"`}); err != nil {
 		t.Fatalf("small->small: %v", err)
 	}
 	// 2. small -> large
-	if _, err := p.setField([]interface{}{tx, "t", "k1", "~:b", large2}); err != nil {
+	if _, err := p.invoke("set-field", []interface{}{tx, "t", "k1", "~:b", large2}); err != nil {
 		t.Fatalf("small->large: %v", err)
 	}
 	// 3. large -> small
-	if _, err := p.setField([]interface{}{tx, "t", "k1", "~:big", `"shrunk"`}); err != nil {
+	if _, err := p.invoke("set-field", []interface{}{tx, "t", "k1", "~:big", `"shrunk"`}); err != nil {
 		t.Fatalf("large->small: %v", err)
 	}
 	// 4. large -> large (should keep smallComp untouched)
 	large3 := `"` + string(bytes.Repeat([]byte("LARGE-BODY-3-"), 90)) + `"`
-	if _, err := p.setField([]interface{}{tx, "t", "k1", "~:b", large3}); err != nil {
+	if _, err := p.invoke("set-field", []interface{}{tx, "t", "k1", "~:b", large3}); err != nil {
 		t.Fatalf("large->large: %v", err)
 	}
 	// 5. delete small field
-	if _, err := p.deleteField([]interface{}{tx, "t", "k1", "~:c"}); err != nil {
+	if _, err := p.invoke("delete-field", []interface{}{tx, "t", "k1", "~:c"}); err != nil {
 		t.Fatalf("delete small: %v", err)
 	}
 	// 6. add new small field
-	if _, err := p.setField([]interface{}{tx, "t", "k1", "~:new", `"added-val"`}); err != nil {
+	if _, err := p.invoke("set-field", []interface{}{tx, "t", "k1", "~:new", `"added-val"`}); err != nil {
 		t.Fatalf("add small: %v", err)
 	}
 
@@ -929,7 +930,7 @@ func TestEnvelopeV2SmallBlockAndTransitions(t *testing.T) {
 		"~:new": `"added-val"`,
 	}
 	for k, w := range want {
-		r, err := p.getPath([]interface{}{tx, "t", "k1", k})
+		r, err := p.invoke("get-path", []interface{}{tx, "t", "k1", k})
 		if err != nil {
 			t.Fatalf("getPath(%s): %v", k, err)
 		}
@@ -938,7 +939,7 @@ func TestEnvelopeV2SmallBlockAndTransitions(t *testing.T) {
 			t.Errorf("field %s: got %v, want [field %s]", k, got, w)
 		}
 	}
-	r, err := p.getPath([]interface{}{tx, "t", "k1", "~:c"})
+	r, err := p.invoke("get-path", []interface{}{tx, "t", "k1", "~:c"})
 	if err != nil {
 		t.Fatalf("getPath(~:c): %v", err)
 	}
@@ -1016,14 +1017,14 @@ func TestLegacyV1EnvelopeMutatesToV2(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildEnvelopeV1: %v", err)
 	}
-	if _, err := p.put([]interface{}{tx, "t", "k1", string(v1)}); err != nil {
+	if _, err := putStored(t, p, tx, "k1", v1); err != nil {
 		t.Fatalf("put v1: %v", err)
 	}
-	if _, err := p.setField([]interface{}{tx, "t", "k1", "~:c", `"thr"`}); err != nil {
+	if _, err := p.invoke("set-field", []interface{}{tx, "t", "k1", "~:c", `"thr"`}); err != nil {
 		t.Fatalf("setField on v1: %v", err)
 	}
 	for _, kv := range [][2]string{{"~:a", `"one"`}, {"~:b", `"two"`}, {"~:c", `"thr"`}} {
-		r, err := p.getPath([]interface{}{tx, "t", "k1", kv[0]})
+		r, err := p.invoke("get-path", []interface{}{tx, "t", "k1", kv[0]})
 		if err != nil {
 			t.Fatalf("getPath(%s): %v", kv[0], err)
 		}
@@ -1051,7 +1052,7 @@ func TestCompactNoLargeZeroTailAndPageSize(t *testing.T) {
 	for i := 0; i < 1000; i++ {
 		_, _ = rand.Read(buf)
 		val := base64.StdEncoding.EncodeToString(buf)
-		if _, err := p.put([]interface{}{tx, "b", fmt.Sprintf("k%04d", i), val}); err != nil {
+		if _, err := p.invoke("put", []interface{}{tx, "b", fmt.Sprintf("k%04d", i), val}); err != nil {
 			t.Fatalf("put: %v", err)
 		}
 	}
@@ -1063,7 +1064,7 @@ func TestCompactNoLargeZeroTailAndPageSize(t *testing.T) {
 		t.Fatalf("compact: %v", err)
 	}
 
-	stRaw, err := p.stats([]interface{}{h})
+	stRaw, err := p.invoke("stats", []interface{}{h})
 	if err != nil {
 		t.Fatalf("stats: %v", err)
 	}
@@ -1077,11 +1078,11 @@ func TestCompactNoLargeZeroTailAndPageSize(t *testing.T) {
 	if runtime.GOOS != "windows" && tail > 256*1024 {
 		t.Fatalf("compacted file left huge unused tail: file=%d, tx=%d, tail=%d", fileSz, txSz, tail)
 	}
-	db, err := p.db(h.(string))
+	ref, err := p.lookup(h.(string))
 	if err != nil {
 		t.Fatalf("db: %v", err)
 	}
-	if ps := db.Info().PageSize; ps != defaultPageSize {
+	if ps := ref.db.Info().PageSize; ps != defaultPageSize {
 		t.Errorf("page size: got %d, want %d", ps, defaultPageSize)
 	}
 }
@@ -1104,7 +1105,7 @@ func TestGetManyPathsAndReverseScanAndLazyReadTx(t *testing.T) {
 			{"~:id", `"` + k + `"`},
 			{"~:big", `"` + string(bytes.Repeat([]byte(k), 400)) + `"`},
 		})
-		if _, err := p.put([]interface{}{tx, "t", k, string(env)}); err != nil {
+		if _, err := putStored(t, p, tx, k, env); err != nil {
 			t.Fatalf("put %s: %v", k, err)
 		}
 	}
@@ -1123,7 +1124,7 @@ func TestGetManyPathsAndReverseScanAndLazyReadTx(t *testing.T) {
 	defer func() { _, _ = p.finish([]interface{}{rtx}, false) }()
 
 	// Reverse scan with bounds.
-	revRaw, err := p.scan([]interface{}{rtx, "t", "b", false, "d", true, 0, true})
+	revRaw, err := p.invoke("scan", []interface{}{rtx, "t", "b", false, "d", true, 0, true})
 	if err != nil {
 		t.Fatalf("reverse scan: %v", err)
 	}
@@ -1136,7 +1137,7 @@ func TestGetManyPathsAndReverseScanAndLazyReadTx(t *testing.T) {
 	}
 
 	// get-many-paths projects only ~:id and skips missing keys.
-	gmpRaw, err := p.getManyPaths([]interface{}{rtx, "t", []interface{}{"d", "missing", "a"}, []interface{}{"~:id"}, true})
+	gmpRaw, err := p.invoke("get-many-paths", []interface{}{rtx, "t", []interface{}{"d", "missing", "a"}, []interface{}{"~:id"}, true})
 	if err != nil {
 		t.Fatalf("get-many-paths: %v", err)
 	}
@@ -1205,4 +1206,15 @@ func TestEnvelopeV2TopLevelVerboseBinary(t *testing.T) {
 	if string(got) != topBin {
 		t.Fatalf("top-level binary round-trip mismatch")
 	}
+}
+
+// Fixtures represent stored binary records, which aren't UTF-8 wire strings.
+func putStored(t *testing.T, p *pod, id interface{}, key string, raw []byte) (interface{}, error) {
+	t.Helper()
+	p.mu.Lock()
+	r := p.txs[id.(string)]
+	p.mu.Unlock()
+	r.use.Lock()
+	defer r.use.Unlock()
+	return r.put([]interface{}{id, "t", key, string(raw)})
 }

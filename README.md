@@ -12,7 +12,7 @@ sorting and projection are the caller's business, built on top of `scan`.
 
 ```clojure
 (require '[babashka.pods :as pods])
-(pods/load-pod 'frozenlock/bbolt "0.1.4")
+(pods/load-pod 'frozenlock/bbolt "0.1.5")
 
 (require '[pod.frozenlock.bbolt :as b])
 ```
@@ -20,7 +20,7 @@ sorting and projection are the caller's business, built on top of `scan`.
 Or declare it in `bb.edn` and just `require` the namespace:
 
 ```clojure
-{:pods {frozenlock/bbolt {:version "0.1.4"}}}
+{:pods {frozenlock/bbolt {:version "0.1.5"}}}
 ```
 
 ## Namespace
@@ -29,9 +29,9 @@ Or declare it in `bb.edn` and just `require` the namespace:
 
 ## Vars
 
-Every var takes the transaction id as its first argument (except `open`,
-`close`, `begin`, `begin-read` and `compact`, which take the handle). `begin`
-and `begin-read` return the transaction id.
+`open` returns a database handle. `begin` and `begin-read` take a handle and
+return a transaction ID. Reads also accept a handle for a short snapshot,
+except `raw-size`, which requires a transaction. Writes require a transaction.
 
 | var | args | returns |
 |---|---|---|
@@ -64,19 +64,30 @@ and `begin-read` return the transaction id.
 | `delete-bucket` | `tx`, `bucket` | `nil` |
 | `count` | `tx`, `bucket` | integer |
 | `stats` | `tx` or `handle` | map |
-| `compact` | `handle` | `nil` |
+| `compact` | `handle` | map with `before` and `after` file sizes in bytes |
 
 Keys and values are strings. Keys are ordered bytewise, so a caller that wants
 a particular order encodes it into the key. `nil` `from`/`to` means unbounded;
 `limit <= 0` means no limit.
 
-`open` takes a `durable?` flag, default `true`. `false` sets bbolt's `NoSync`:
-commits no longer fsync, so a power loss can lose recent commits while the
-file stays consistent.
+`open` defaults to durable commits. Handles sharing a resolved path share
+the first open's sync setting. Passing `false` sets bbolt's `NoSync`, which
+can cause lost writes **or database corruption** after a crash or power loss.
+Use it only for data you can recreate.
 
-`put-doc` is the envelope writer: `keys` are the field keys, `offsets` one
-`[offset length]` pair per key into `body`, and the pod compresses each slice
-and assembles the envelope. Passing `nil` for `keys` stores `body` verbatim.
+`put-doc` takes one `[offset length]` pair per field key, measured in UTF-8
+bytes within `body`. Both ends must be character boundaries. For a plain
+document, pass `nil` for both keys and offsets. The pod may compress the body
+transparently. Invalid write arguments are rejected before changing the
+bucket. Roll back a transaction after any failed write.
+
+Scans and multi-key reads build a complete JSON reply in memory. Keep the
+result size in mind even when reading compressed values. Multi-row calls
+return an error once the accumulated JSON exceeds 1 GiB. For large ranges,
+use a positive limit and continue exclusively from the last returned key
+(the upper bound for a reverse scan). Keep bulk write transactions bounded
+as well. bbolt retains pending values until the transaction ends, even across
+multiple RPCs.
 
 ### Return shapes
 
@@ -96,12 +107,13 @@ plain transit document or an envelope whose fields are stored separately:
 kept apart because they call for different fallbacks: a missing field still
 has a document to read, a missing document does not.
 
-Each blob is a complete transit value on its own — the writer disables
-transit's cache, so a blob never refers to another field's encoding.
-
-`get-paths` and `scan-paths` project instead: they return the same
-`[kind payload]` shape for an envelope, but a plain document comes back as a
-projected map (or `["doc" blob]` when `project-plain?` is false).
+Supply independently decodable Transit blobs for envelope fields.
+`get-paths`, `get-many-paths` and `scan-paths` select top-level fields and
+preserve nested values. Successful projections return `["fields" pairs]`.
+Plain documents fall back to `["doc" blob]` when projection is disabled,
+the shape is unsupported, or a Transit cache reference may require context
+from another field. Passing an empty field list to `get-paths` requests the
+whole value. The bulk variants can return an empty field list.
 
 ## Compaction
 
@@ -117,21 +129,39 @@ database, not to what was freed:
 | 1 GB | ~5.6 s |
 | 10 GB | ~56 s |
 
-Roughly 180 MB/s, and it needs **2× the database size free** while it runs.
+Allow free space for a second copy plus filesystem and bbolt overhead.
+The copy commits roughly every 64 MiB of stored keys and values. Larger
+individual records, page allocations, freelists and mapped pages can raise
+peak memory above this threshold.
 
-The writer slot is held for the whole operation, so writes block for its
-duration; reads are unaffected. That is fine for the sizes above, but on a
-database of tens of GB, schedule compaction rather than triggering it from a
-write path.
+Compaction waits for the database's writer slot. Other databases remain
+available. Reads can continue during copying. The final swap waits for active
+operations and rolls back open snapshots on that database. Finish transactions
+before requesting maintenance. Never call `compact` while holding its writer.
+
+The destination is a unique file in the resolved database directory. It is
+synced before replacement, even with `NoSync`. On Unix the pod also syncs
+the parent directory. Hard-linked databases cannot be compacted. Keep other
+processes from opening or changing the database during maintenance, since
+the bbolt file lock is released between close and reopen. Windows can reject
+replacement if another process holds an incompatible file handle.
+
+After a swap error, the pod tries to reopen the surviving database for all
+shared handles. If that fails, it invalidates those handles. Reopen the path
+after resolving the reported error.
 
 ## Transactions
 
-`begin` takes bbolt's single writer slot and blocks until it is free; `begin-read`
-takes a read-only snapshot and never blocks. Clients may also use lazy
-client-named transaction ids (`handle:N` for a write tx, `handle:rN` for a
-lock-free read-only tx) which begin on first operation to save a round-trip. A
-transaction must be committed or rolled back — an abandoned writer transaction
-blocks every later writer.
+`begin` takes bbolt's single writer slot. `begin-read` takes a read-only
+snapshot without taking that slot. Lazy IDs (`handle:N` for writes,
+`handle:rN` for reads) start on first use. Use a fresh ID per transaction.
+Calls on one transaction are serialized. Wait for their results before
+committing or rolling back.
+
+Always finish transactions promptly. An abandoned writer blocks later writers.
+A long-running snapshot can hold old pages and delay a writer that needs to
+grow and remap the file. New readers can also wait during remapping. Avoid
+waiting for a write to finish while holding a snapshot it may need released.
 
 ## Document envelopes & compression
 
@@ -150,13 +180,15 @@ header   := [uvarint count] [uvarint smallCompLen] ([u8 smallCodec] if smallComp
 Envelopes written under the earlier `PBB1` and `DRS1` markers still decode
 transparently (and upgrade to `PBB2` on mutation).
 
-A value is only treated as an envelope or `PBZ1` when its header parses. `put`
-stores opaque strings, so a plain value that happens to start with `PBB2`,
-`PBB1`, `DRS1`, or `PBZ1` is returned unchanged rather than being misread. Each
-large field is compressed when that helps: **zstd** at
-`SpeedBetterCompression` (`WithSingleSegment(true)`) first, falling back to
-**flate** when zstd stores the input raw. New and compacted databases use `8 KiB`
-pages (`64 KiB` `AllocSize` during `compact`, `1 MiB` on normal opens).
+Plain strings with invalid envelope headers are returned as plain values.
+Valid binary storage headers are reserved, so avoid using complete encoded
+envelopes as opaque strings. Large fields use zstd at
+`SpeedBetterCompression` with automatic framing and a flate fallback.
+Older single-segment zstd frames remain readable. The per-value byte limit
+is bbolt's `2^31 - 2`, subject to protocol framing and available memory.
+New and compacted databases use 8 KiB pages. The normal allocation increment
+is 1 MiB and compaction uses 64 KiB. On Windows the physical file can grow
+to match the memory mapping.
 
 The envelope is what makes multi-MB documents cheap to read:
 
@@ -177,8 +209,8 @@ script/test
 
 `script/test` builds the binary, runs the Go tests (which call the internals
 directly), then runs `test/script.clj`, which loads the built binary as a pod
-and exercises it over bencode. The second half is what catches a var declared
-in `describe` but missing from the dispatch switch, or the reverse.
+and exercises it over bencode. The second half checks the advertised vars and exercises real
+Babashka calls. Use `go test -race ./...` for concurrency checks.
 
 ## Versioning
 

@@ -126,8 +126,8 @@
     ;; A var listed in `describe` but missing from the dispatch switch fails
     ;; with "unknown var" on first call, not at load time - so touch them all.
     (doseq [v '[version open close begin begin-read commit rollback
-                get get-many get-path get-paths raw-size put put-many
-                put-field put-doc put-doc-many delete delete-many
+                get get-many get-many-paths get-path get-paths raw-size put put-many
+                put-field set-field delete-field put-doc put-doc-many delete delete-many
                 scan scan-paths buckets create-bucket delete-bucket
                 count stats compact]]
       (is (some? (resolve (symbol "pod.frozenlock.bbolt" (name v))))
@@ -406,6 +406,31 @@
                    (is (every? (fn [[_ v]] (not (contains? (thaw-projected v) :body)))
                                res)
                        "the unprojected field is not transferred")))))))
+
+(deftest plain-transit-cache-references
+  (with-db
+    (fn [h]
+      (doseq [[doc field] [[{:name :name} :name]
+                           [{:a {:longname 1} :longname 2} :longname]]]
+        (let [raw (enc doc)
+              fields [(enc field)]]
+          (in-tx h (fn [tx] (b/put tx "b" "k" raw)))
+          (read-tx h
+            (fn [tx]
+              (doseq [result [(b/get-paths tx "b" "k" fields)
+                              (second (first (b/get-many-paths tx "b" ["k"] fields)))
+                              (second (first (b/scan-paths tx "b" nil false nil false 0 fields)))]]
+                (is (= (get doc field) (get (thaw result) field)))
+                (when (.contains raw "\"^0\"")
+                  (is (= ["doc" raw] result)))))))))))
+
+(deftest mutate-fields-over-wire
+  (with-db
+    (fn [h]
+      (in-tx h (fn [tx]
+                 (put-doc! tx "b" "k" {:body (big-body 5000)})
+                 (is (= ["added" ""] (b/set-field tx "b" "k" (enc :new) (enc 1))))
+                 (is (= ["ok" ""] (b/delete-field tx "b" "k" (enc :new)))))))))
 
 ;;; -- envelopes --------------------------------------------------------------
 

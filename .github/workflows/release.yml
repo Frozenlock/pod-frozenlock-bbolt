@@ -30,6 +30,23 @@ jobs:
       - name: test
         run: script/test
 
+      - name: Check release versions
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          manifest_version=$(grep -o ':pod/version *"[^"]*"' registry/manifest.edn \
+                             | grep -o '[0-9][^"]*')
+          echo "tag $version, manifest $manifest_version"
+          [ "$version" = "$manifest_version" ] || {
+            echo "::error::tag $version does not match the manifest's $manifest_version"
+            exit 1
+          }
+          pod_version=$(sed -n 's/^const version = "\([^"]*\)"$/\1/p' main.go)
+          [ "$version" = "$pod_version" ] || {
+            echo "::error::tag $version does not match main.go version $pod_version"
+            exit 1
+          }
+
       - uses: goreleaser/goreleaser-action@v6
         with:
           version: '~> v2'
@@ -43,14 +60,6 @@ jobs:
       - name: verify the manifest URLs resolve
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          manifest_version=$(grep -o ':pod/version *"[^"]*"' registry/manifest.edn \
-                             | grep -o '[0-9][^"]*')
-          echo "tag $version, manifest $manifest_version"
-          [ "$version" = "$manifest_version" ] || {
-            echo "::error::tag $version does not match the manifest's $manifest_version"
-            exit 1
-          }
           grep -o 'https://github.com/[^"]*\.zip' registry/manifest.edn \
             | while read -r url; do
                 code=$(curl -s -o /dev/null -w '%{http_code}' -L "$url")

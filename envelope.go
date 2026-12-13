@@ -9,6 +9,7 @@ import (
 	"io"
 
 	"github.com/klauspost/compress/zstd"
+	bolt "go.etcd.io/bbolt"
 )
 
 // A stored value is one of:
@@ -61,7 +62,10 @@ const (
 
 	// compressMin is the smallest field stored/compressed independently;
 	// fields smaller than this are packed together in PBB2's small-field block.
-	compressMin = 256
+	compressMin  = 256
+	maxValueSize = bolt.MaxValueSize
+	maxSmallSize = 65535 * (compressMin - 1)
+	decodeWindow = 16 << 20
 	// plainCompressMin is the smallest plain document or small-field block
 	// worth trying zstd on.
 	plainCompressMin = 128
@@ -76,16 +80,14 @@ const (
 // are written once and read many times. The encoders are safe for concurrent
 // use, so one pair serves every request.
 var (
-	// WithSingleSegment writes the exact content size into the zstd frame header
-	// and omits the window descriptor, saving a few bytes on every small blob
-	// and letting zstdDec preallocate the exact output buffer automatically.
 	zstdEnc, _ = zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(zstd.SpeedBetterCompression),
-		zstd.WithSingleSegment(true),
+		zstd.WithEncoderConcurrency(2),
 		zstd.WithEncoderCRC(false),
 	)
-	zstdDec, _ = zstd.NewReader(nil)
-	strictB64  = base64.StdEncoding.Strict()
+	zstdDec, _   = zstd.NewReader(nil, zstd.WithDecoderMaxMemory(decodeWindow), zstd.WithDecoderConcurrency(2))
+	largeDecodes = make(chan struct{}, 2)
+	strictB64    = base64.StdEncoding.Strict()
 )
 
 type envField struct {
@@ -137,10 +139,10 @@ func unpackPlain(v []byte) []byte {
 		return v
 	}
 	origLen, n := binary.Uvarint(v[4:])
-	if n <= 0 || origLen > 1<<30 {
+	if n <= 0 || origLen > maxValueSize {
 		return v
 	}
-	out, err := zstdDec.DecodeAll(v[4+n:], make([]byte, 0, origLen))
+	out, err := decodeZstd(v[4+n:], int(origLen))
 	if err != nil || uint64(len(out)) != origLen {
 		return v
 	}
@@ -252,11 +254,14 @@ func parseEnvelope(v []byte) (*parsedEnv, error) {
 
 func parseEnvelopeV1(v []byte) (*parsedEnv, error) {
 	hl := int(binary.BigEndian.Uint32(v[4:8]))
-	if hl < 2 || 8+hl > len(v) {
+	if hl < 2 || hl > len(v)-8 {
 		return nil, fmt.Errorf("bad envelope header length: %d", hl)
 	}
 	hdr, body := v[8:8+hl], v[8+hl:]
 	n := int(binary.BigEndian.Uint16(hdr[0:2]))
+	if n > (hl-2)/15 {
+		return nil, fmt.Errorf("truncated envelope fields")
+	}
 	fields := make([]envField, 0, n)
 	p := 2
 	for i := 0; i < n; i++ {
@@ -276,7 +281,7 @@ func parseEnvelopeV1(v []byte) (*parsedEnv, error) {
 			flags:   hdr[p+kl+12],
 		}
 		p += kl + 13
-		if int(f.off)+int(f.length) > len(body) {
+		if f.flags > envModeFlate || f.origLen > maxValueSize || uint64(f.off)+uint64(f.length) > uint64(len(body)) {
 			return nil, fmt.Errorf("envelope field %q out of range", f.key)
 		}
 		fields = append(fields, f)
@@ -286,7 +291,7 @@ func parseEnvelopeV1(v []byte) (*parsedEnv, error) {
 
 func parseEnvelopeV2(v []byte) (*parsedEnv, error) {
 	hdrLen, n := binary.Uvarint(v[4:])
-	if n <= 0 || hdrLen == 0 || 4+uint64(n)+hdrLen > uint64(len(v)) {
+	if n <= 0 || hdrLen == 0 || hdrLen > uint64(len(v)-4-n) {
 		return nil, fmt.Errorf("bad v2 envelope header length")
 	}
 	hdrStart := 4 + n
@@ -321,6 +326,9 @@ func parseEnvelopeV2(v []byte) (*parsedEnv, error) {
 	}
 	body := rest[smallCompLen:]
 
+	if count > uint64((len(hdr)-p)/3) {
+		return nil, fmt.Errorf("truncated v2 fields")
+	}
 	fields := make([]envField, 0, count)
 	var smallOff, bodyOff uint32
 	for i := 0; i < int(count); i++ {
@@ -340,24 +348,24 @@ func parseEnvelopeV2(v []byte) (*parsedEnv, error) {
 		mode := flags & envModeMask
 
 		fl, c := binary.Uvarint(hdr[p:])
-		if c <= 0 {
-			return nil, fmt.Errorf("truncated v2 field length")
+		if c <= 0 || fl > maxValueSize {
+			return nil, fmt.Errorf("invalid v2 field length")
 		}
 		p += c
 
 		var origLen uint32
 		if mode == envModeFlate {
 			ol, c := binary.Uvarint(hdr[p:])
-			if c <= 0 {
-				return nil, fmt.Errorf("truncated v2 flate origLen")
+			if c <= 0 || ol > maxValueSize {
+				return nil, fmt.Errorf("invalid v2 flate origLen")
 			}
 			p += c
 			origLen = uint32(ol)
 		}
 
 		if mode == envModeSmall {
-			if smallCompLen == 0 {
-				return nil, fmt.Errorf("v2 small field without small block")
+			if fl >= compressMin || (smallCompLen == 0 && fl != 0) {
+				return nil, fmt.Errorf("invalid v2 small field")
 			}
 			fields = append(fields, envField{
 				key:     key,
@@ -381,7 +389,7 @@ func parseEnvelopeV2(v []byte) (*parsedEnv, error) {
 			bodyOff += uint32(fl)
 		}
 	}
-	if p != len(hdr) || int(bodyOff) != len(body) {
+	if p != len(hdr) || int(bodyOff) != len(body) || (smallCodec == smallCodecRaw && len(smallComp) != int(smallOff)) {
 		return nil, fmt.Errorf("v2 envelope size mismatch")
 	}
 	return &parsedEnv{
@@ -423,6 +431,11 @@ func marshalEnvelopeV2(fields []envField, smallComp []byte, smallCodec byte, bod
 		}
 		hdr = binary.AppendUvarint(hdr, uint64(len(f.key)))
 		hdr = append(hdr, f.key...)
+		// Normalize legacy empty small fields too. Removing the last nonempty
+		// sibling must not leave a small field without a block for old readers.
+		if f.length == 0 && f.flags&envModeMask == envModeSmall {
+			f.flags &^= envModeMask
+		}
 		hdr = append(hdr, f.flags)
 		hdr = binary.AppendUvarint(hdr, uint64(f.length))
 		if f.flags&envModeMask == envModeFlate {
@@ -434,7 +447,11 @@ func marshalEnvelopeV2(fields []envField, smallComp []byte, smallCodec byte, bod
 	copy(pre[:4], envMagicV2)
 	pn := 4 + binary.PutUvarint(pre[4:], uint64(len(hdr)))
 
-	out := make([]byte, pn+len(hdr)+len(smallComp)+len(body))
+	size := pn + len(hdr) + len(smallComp) + len(body)
+	if size > maxValueSize {
+		return nil, fmt.Errorf("encoded envelope exceeds bbolt value limit")
+	}
+	out := make([]byte, size)
 	pos := copy(out, pre[:pn])
 	pos += copy(out[pos:], hdr)
 	pos += copy(out[pos:], smallComp)
@@ -451,6 +468,9 @@ func prepareField(blob []byte) (stored []byte, origLen uint32, flags byte, isSma
 	if rawBin, bf, ok := unwrapTransitBinary(blob); ok {
 		payload = rawBin
 		binFlag = bf
+	}
+	if len(payload) == 0 {
+		return payload, 0, envModeRaw, false
 	}
 	if len(payload) < compressMin {
 		return payload, uint32(len(payload)), envModeSmall | binFlag, true
@@ -535,7 +555,16 @@ func (e *parsedEnv) ensureSmallRaw() ([]byte, error) {
 		return e.smallRaw, nil
 	}
 	if e.smallCodec == smallCodecZstd {
-		out, err := zstdDec.DecodeAll(e.smallComp, nil)
+		size := 0
+		for _, f := range e.fields {
+			if f.flags&envModeMask == envModeSmall {
+				size += int(f.length)
+			}
+		}
+		if size > maxSmallSize {
+			return nil, fmt.Errorf("small block too large")
+		}
+		out, err := decodeZstd(e.smallComp, size)
 		if err != nil {
 			return nil, err
 		}
@@ -601,13 +630,19 @@ func (e *parsedEnv) updateField(want string, blob []byte, allowAdd bool) (envByt
 		}
 		if f.flags&envModeMask == envModeSmall {
 			if touchSmall {
-				src := smallRaw[f.off : f.off+f.length]
+				src, err := fieldSlice(smallRaw, f)
+				if err != nil {
+					return nil, false, false, err
+				}
 				f.off = uint32(smallBuf.Len())
 				smallBuf.Write(src)
 			}
 			newFields = append(newFields, f)
 		} else {
-			src := e.body[f.off : f.off+f.length]
+			src, err := fieldSlice(e.body, f)
+			if err != nil {
+				return nil, false, false, err
+			}
 			f.off = uint32(bodyBuf.Len())
 			bodyBuf.Write(src)
 			newFields = append(newFields, f)
@@ -670,13 +705,19 @@ func (e *parsedEnv) removeField(want string) (envBytes []byte, found bool, err e
 		}
 		if f.flags&envModeMask == envModeSmall {
 			if touchSmall {
-				src := smallRaw[f.off : f.off+f.length]
+				src, err := fieldSlice(smallRaw, f)
+				if err != nil {
+					return nil, false, err
+				}
 				f.off = uint32(smallBuf.Len())
 				smallBuf.Write(src)
 			}
 			kept = append(kept, f)
 		} else {
-			src := e.body[f.off : f.off+f.length]
+			src, err := fieldSlice(e.body, f)
+			if err != nil {
+				return nil, false, err
+			}
 			f.off = uint32(bodyBuf.Len())
 			bodyBuf.Write(src)
 			kept = append(kept, f)
@@ -724,48 +765,104 @@ func compressField(b []byte) ([]byte, byte, bool) {
 	return b, 0, false
 }
 
-func (e *parsedEnv) fieldBytes(f envField) ([]byte, error) {
-	mode := f.flags & envModeMask
-	var raw []byte
-	switch mode {
-	case envModeSmall:
-		smallRaw, err := e.ensureSmallRaw()
+// expected is -1 for PBB2's independently compressed fields. Do not
+// preallocate an unverified original size. DecodeAll has a small hard cap,
+// while large values grow incrementally as actual bytes are decoded.
+func decodeZstd(blob []byte, expected int) ([]byte, error) {
+	var h zstd.Header
+	if err := h.Decode(blob); err != nil {
+		return nil, err
+	}
+	if h.Skippable || expected > maxValueSize || h.FrameContentSize > maxValueSize || (expected >= 0 && h.HasFCS && h.FrameContentSize != uint64(expected)) {
+		return nil, fmt.Errorf("invalid zstd size")
+	}
+	if h.HasFCS && h.FrameContentSize <= decodeWindow || !h.HasFCS && expected >= 0 && expected <= decodeWindow {
+		raw, err := zstdDec.DecodeAll(blob, nil)
+		if err == nil && expected >= 0 && len(raw) != expected {
+			return nil, fmt.Errorf("zstd size mismatch")
+		}
+		return raw, err
+	}
+	largeDecodes <- struct{}{}
+	defer func() { <-largeDecodes }()
+	var input io.Reader = bytes.NewReader(blob)
+	if h.SingleSegment {
+		// v0.1.4 forced single-segment even for large values. Its encoder
+		// used an 8 MiB search window. Supply an explicit window to the
+		// streaming decoder so a forged content size cannot size its history.
+		h.SingleSegment = false
+		h.WindowSize = decodeWindow
+		header, err := h.AppendTo(nil)
 		if err != nil {
 			return nil, err
 		}
-		if int(f.off)+int(f.length) > len(smallRaw) {
-			return nil, fmt.Errorf("small field %q out of range", f.key)
-		}
-		raw = smallRaw[f.off : f.off+f.length]
-	case envModeRaw:
-		raw = e.body[f.off : f.off+f.length]
-	case envModeZstd:
-		blob := e.body[f.off : f.off+f.length]
+		input = io.MultiReader(bytes.NewReader(header), bytes.NewReader(blob[h.HeaderSize:]))
+	}
+	dec, err := zstd.NewReader(input, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(decodeWindow), zstd.WithDecodeBuffersBelow(0))
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+	if h.HasFCS {
+		expected = int(h.FrameContentSize)
+	}
+	return readBounded(dec, expected)
+}
+
+func readBounded(r io.Reader, expected int) ([]byte, error) {
+	limit := expected
+	if limit < 0 {
+		limit = maxValueSize
+	}
+	if limit > maxValueSize {
+		return nil, fmt.Errorf("value too large")
+	}
+	raw, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > limit || (expected >= 0 && len(raw) != expected) {
+		return nil, fmt.Errorf("decompressed size mismatch")
+	}
+	return raw, nil
+}
+
+func fieldSlice(src []byte, f envField) ([]byte, error) {
+	end := uint64(f.off) + uint64(f.length)
+	if end > uint64(len(src)) {
+		return nil, fmt.Errorf("field %q out of range", f.key)
+	}
+	return src[f.off:end], nil
+}
+
+func (e *parsedEnv) fieldBytes(f envField) ([]byte, error) {
+	mode := f.flags & envModeMask
+	src := e.body
+	if mode == envModeSmall {
 		var err error
-		if f.origLen > 0 {
-			raw, err = zstdDec.DecodeAll(blob, make([]byte, 0, f.origLen))
-			if err != nil {
-				return nil, err
-			}
-			if len(raw) != int(f.origLen) {
-				return nil, fmt.Errorf("decompressed %d bytes, expected %d", len(raw), f.origLen)
-			}
-		} else {
-			raw, err = zstdDec.DecodeAll(blob, nil)
-			if err != nil {
-				return nil, err
-			}
-		}
-	case envModeFlate:
-		blob := e.body[f.off : f.off+f.length]
-		r := flate.NewReader(bytes.NewReader(blob))
-		defer r.Close()
-		raw = make([]byte, f.origLen)
-		if _, err := io.ReadFull(r, raw); err != nil {
+		src, err = e.ensureSmallRaw()
+		if err != nil {
 			return nil, err
 		}
-	default:
-		return nil, fmt.Errorf("unknown field mode %d", mode)
+	}
+	raw, err := fieldSlice(src, f)
+	if err != nil {
+		return nil, err
+	}
+	switch mode {
+	case envModeZstd:
+		expected := -1
+		if f.origLen > 0 {
+			expected = int(f.origLen)
+		}
+		raw, err = decodeZstd(raw, expected)
+	case envModeFlate:
+		reader := flate.NewReader(bytes.NewReader(raw))
+		defer reader.Close()
+		raw, err = readBounded(reader, int(f.origLen))
+	}
+	if err != nil {
+		return nil, err
 	}
 	if f.flags&envFlagBinary != 0 {
 		return wrapTransitBinary(raw, f.flags), nil

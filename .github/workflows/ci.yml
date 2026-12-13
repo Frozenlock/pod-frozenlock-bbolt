@@ -73,3 +73,7 @@ jobs:
       # Builds, runs the Go tests, then the protocol suite over bencode.
       - name: test
         run: script/test
+
+      - name: Race detector
+        if: matrix.os == 'ubuntu-latest'
+        run: go test -race ./...

@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [0.1.5]
+
+- Bound `bolt.Compact` to 64 MiB incremental commits (`compactTxMaxSize`) so
+  compacting multi-GB databases runs in bounded RAM instead of buffering the
+  entire database in Go heap.
+- Per-database lifecycle locking (`maintenance` / `gate`) and per-transaction
+  synchronization (`use` mutex + synchronous `reserve` before async dispatch):
+  eliminates mmap use-after-close races during `compact`/`close`/`rollback`,
+  prevents orphaned lazy writers, coalesces concurrent first ops, rejects
+  pending commits, and removes the global `closeMu` deadlock across DBs.
+- Hardened compaction replacement: unique `os.CreateTemp` FD handoff, symlink
+  resolution, hardlink rejection, mandatory `dst.Sync()`, POSIX parent-directory
+  `fsync`, and guaranteed reopen-or-evict recovery after `db.Close()`.
+- Fixed `:json` Transit projection when Babashka emits `"^N"` cache references
+  by falling back conservatively to returning the whole document (`["doc", raw]`).
+- Hardened envelope parsing/mutation and compression: checked arithmetic and
+  centralized bounds-checked slicing, bounded zstd decoder memory/concurrency
+  and encoder concurrency (`2`), fixed zero-length small fields, removed forced
+  single-segment >512 MiB asymmetry, and added strict pre-mutation write
+  argument validation.
+- Pinned `stats` inside a transaction/view, validated exact `ns+"/"` var prefix,
+  drained worker goroutines on shutdown, added `go test -race` to CI, and moved
+  release version consistency checks before GoReleaser publication.
+
 ## [0.1.4]
 
 - `set-field` upserts one field of an envelope: it replaces the field when it
