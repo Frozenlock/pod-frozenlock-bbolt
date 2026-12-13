@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -1070,7 +1071,10 @@ func TestCompactNoLargeZeroTailAndPageSize(t *testing.T) {
 	fileSz := st["file-size"].(int64)
 	txSz := st["tx-size"].(int64)
 	tail := fileSz - txSz
-	if tail > 256*1024 {
+	// On Windows, bbolt's mmap() (bolt_windows.go) unconditionally truncates
+	// the file to the next power-of-2 mmapSize regardless of AllocSize, so
+	// only Unix enforces the tight compactAllocSize tail bound.
+	if runtime.GOOS != "windows" && tail > 256*1024 {
 		t.Fatalf("compacted file left huge unused tail: file=%d, tx=%d, tail=%d", fileSz, txSz, tail)
 	}
 	db, err := p.db(h.(string))

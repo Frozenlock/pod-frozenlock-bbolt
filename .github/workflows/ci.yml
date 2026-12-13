@@ -49,9 +49,12 @@ jobs:
 
       - name: setup babashka (x64, emulated)
         if: matrix.bb == 'amd64'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          version=$(curl -s https://api.github.com/repos/babashka/babashka/releases/latest \
+          version=$(curl -sfL -H "Authorization: Bearer ${GH_TOKEN}" \
+                      https://api.github.com/repos/babashka/babashka/releases/latest \
                     | grep -o '"tag_name": *"v[^"]*"' | grep -o '[0-9][^"]*')
           echo "babashka $version (windows-amd64)"
           curl -sL -o bb.zip \

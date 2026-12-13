@@ -152,6 +152,7 @@ func unpackPlain(v []byte) []byte {
 // unwrapTransitBinary detects a Transit :json / :json-verbose binary value:
 //   - bare string:         "\"~b<base64>\""              -> envFlagBinary
 //   - top-level verbose:   "{\"~#'\":\"~b<base64>\"}"    -> envFlagBinary|envFlagBinaryTop
+//
 // and decodes it to raw bytes so attachments don't pay Base64's +33% tax on
 // disk. Strict RFC 4648 decoding with no line breaks guarantees byte-for-byte
 // lossless re-encoding via wrapTransitBinary.
