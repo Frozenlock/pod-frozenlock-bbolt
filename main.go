@@ -32,20 +32,30 @@ const ns = "pod.frozenlock.bbolt"
 // tag and the pod-registry manifest by the release script.
 const version = "0.1.4"
 
-// Bulk-load page fill. bbolt splits a page when it is half full by default,
-// which for a sequential load means every page is written twice and the file
-// ends up twice the size. 0.9 keeps a little slack for the inserts that follow
-// without paying for the splits.
+// Storage layout tuning:
+//   - defaultPageSize = 8 KiB: sweet spot between packing 1-3 KiB documents
+//     densely (~88-92% fill vs ~70% on 4 KiB pages) and avoiding large overflow
+//     waste on 10-30 KiB documents (half the overflow rounding of 16 KiB pages).
+//     Only applies when creating a new file (including compaction); existing
+//     4 KiB files stay readable and upgrade automatically on `compact`.
+//   - defaultAllocSize = 1 MiB / compactAllocSize = 64 KiB: bbolt's default
+//     AllocSize is 16 MiB, which leaves up to 16 MiB of unused zero tail after
+//     compaction or on the first write following compaction.
+//   - bulkFillPercent = 0.9: fills pages densely on bulk loads (including
+//     index backfill batches of 50).
 const (
-	bulkFillPercent = 0.9
-	bulkFillMin     = 100
+	defaultPageSize  = 8192
+	defaultAllocSize = 1024 * 1024
+	compactAllocSize = 64 * 1024
+	bulkFillPercent  = 0.9
+	bulkFillMin      = 32
 )
 
 var vars = []string{
 	"version",
 	"open", "close",
 	"begin", "begin-read", "commit", "rollback",
-	"get", "get-many", "get-path", "get-paths", "raw-size", "put-field", "set-field", "delete-field", "put", "put-doc", "put-doc-many", "put-many", "delete", "delete-many",
+	"get", "get-many", "get-many-paths", "get-path", "get-paths", "raw-size", "put-field", "set-field", "delete-field", "put", "put-doc", "put-doc-many", "put-many", "delete", "delete-many",
 	"scan", "scan-paths", "buckets", "create-bucket", "delete-bucket", "count", "stats", "compact",
 }
 
@@ -334,9 +344,11 @@ func (p *pod) tx(id string) (tx *bolt.Tx, err error) {
 	if err != nil {
 		return nil, err
 	}
-	// Blocks until bbolt's single writer slot is free, so it must not hold
-	// p.mu - the message loop and other operations need it.
-	tx, db, err = p.beginOn(id[:i], db, true)
+	// "<handle>:r<n>" begins a lock-free read-only snapshot transaction;
+	// "<handle>:<n>" begins a writable transaction (blocking until bbolt's
+	// single writer slot is free, without holding p.mu).
+	writable := !(i+1 < len(id) && id[i+1] == 'r')
+	tx, db, err = p.beginOn(id[:i], db, writable)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +367,7 @@ func (p *pod) tx(id string) (tx *bolt.Tx, err error) {
 		_ = tx.Rollback()
 		return rec.tx, nil
 	}
-	p.txs[id] = &txRec{tx: tx, db: db, writable: true}
+	p.txs[id] = &txRec{tx: tx, db: db, writable: writable}
 	p.mu.Unlock()
 	return tx, nil
 }
@@ -403,14 +415,16 @@ func (p *pod) open(args []interface{}) (interface{}, error) {
 	p.mu.Unlock()
 
 	// A file held by another process still blocks; time out so the caller
-	// gets an error rather than a hang.
-	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: 2 * time.Second})
+	// gets an error rather than a hang. PageSize only applies when creating a
+	// new database; existing files keep their own page size until compacted.
+	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: 2 * time.Second, PageSize: defaultPageSize})
 	if err != nil {
 		return nil, err
 	}
 	// NoSync trades durability for speed: commits no longer fsync, so a power
 	// loss can lose recent commits (the file stays consistent).
 	db.NoSync = !durable
+	db.AllocSize = defaultAllocSize
 
 	p.mu.Lock()
 	p.paths[path] = &dbRef{db: db, refs: 1}
@@ -639,6 +653,68 @@ func (p *pod) getMany(args []interface{}) (interface{}, error) {
 	})
 }
 
+// getManyPaths fetches several keys in one round-trip, projecting each document
+// to only its requested top-level fields (mirroring scan-paths). Used by
+// indexed fetches with `:only` so multi-MB bodies are never read or shipped.
+//
+//	args: tx bucket keys paths [project-plain?]
+func (p *pod) getManyPaths(args []interface{}) (interface{}, error) {
+	bucket := str(args, 1)
+	if len(args) < 4 {
+		return nil, fmt.Errorf("get-many-paths expects 4 arguments")
+	}
+	keys, ok := args[2].([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("get-many-paths expects a list of keys")
+	}
+	wants, ok := args[3].([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("get-many-paths expects a list of paths")
+	}
+	pathKeys := make([]string, len(wants))
+	for i, w := range wants {
+		pathKeys[i], _ = w.(string)
+	}
+	wantB, plainB := projectKeys(pathKeys)
+	projectPlain := true
+	if len(args) > 4 {
+		projectPlain = flag(args, 4)
+	}
+	return p.withTx(str(args, 0), func(tx *bolt.Tx) (interface{}, error) {
+		b := tx.Bucket([]byte(bucket))
+		if b == nil {
+			return []interface{}{}, nil
+		}
+		buf := make([]byte, 0, 4096)
+		buf = append(buf, '[')
+		n := 0
+		for _, k := range keys {
+			ks, ok := k.(string)
+			if !ok {
+				return nil, fmt.Errorf("get-many-paths: key %d is not a string: %v", n, k)
+			}
+			v := b.Get([]byte(ks))
+			if v == nil {
+				continue
+			}
+			if n > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '[')
+			buf = appendJSONString(buf, []byte(ks))
+			buf = append(buf, ',')
+			var err error
+			if buf, err = appendProjectedJSON(buf, v, pathKeys, wantB, plainB, projectPlain); err != nil {
+				return nil, err
+			}
+			buf = append(buf, ']')
+			n++
+		}
+		buf = append(buf, ']')
+		return rawJSON(buf), nil
+	})
+}
+
 // putDoc stores a document as an envelope: the client sends the concatenated
 // field encodings plus their offsets, and the pod compresses each field and
 // writes the offset header. One round-trip, and the stored value is smaller
@@ -661,8 +737,8 @@ func (p *pod) putDoc(args []interface{}) (interface{}, error) {
 		return nil, fmt.Errorf("put-doc expects 6 arguments")
 	}
 	if args[3] == nil {
-		// Small document: a plain transit value is smaller than an envelope.
-		return nil, putKey(b, []byte(str(args, 2)), body)
+		// Small document: store as a plain value (zstd-compressed if worthwhile).
+		return nil, putKey(b, []byte(str(args, 2)), packPlain(body))
 	}
 	keys, ok := args[3].([]interface{})
 	if !ok {
@@ -673,8 +749,7 @@ func (p *pod) putDoc(args []interface{}) (interface{}, error) {
 		return nil, fmt.Errorf("put-doc expects one offset pair per key")
 	}
 
-	fields := make([]envField, 0, len(keys))
-	var out bytes.Buffer
+	items := make([]rawEnvField, 0, len(keys))
 	for i, k := range keys {
 		ks, ok := k.(string)
 		if !ok {
@@ -689,22 +764,9 @@ func (p *pod) putDoc(args []interface{}) (interface{}, error) {
 		if off < 0 || ln < 0 || int(off+ln) > len(body) {
 			return nil, fmt.Errorf("put-doc field %q out of range", ks)
 		}
-		blob := body[int(off):int(off+ln)]
-		orig := len(blob)
-		c, flags, ok := compressField(blob)
-		if ok {
-			blob = c
-		}
-		fields = append(fields, envField{
-			key:     ks,
-			off:     uint32(out.Len()),
-			length:  uint32(len(blob)),
-			origLen: uint32(orig),
-			flags:   flags,
-		})
-		out.Write(blob)
+		items = append(items, rawEnvField{key: ks, blob: body[int(off):int(off+ln)]})
 	}
-	env, err := buildEnvelope(fields, out.Bytes())
+	env, err := encodeEnvelopeV2(items)
 	if err != nil {
 		return nil, err
 	}
@@ -750,8 +812,8 @@ func (p *pod) putDocMany(args []interface{}) (interface{}, error) {
 		key, _ := rec[0].(string)
 		body := []byte(str(rec, 3))
 		if rec[1] == nil {
-			// Small document: a plain transit value is smaller than an envelope.
-			if err := putKey(b, []byte(key), body); err != nil {
+			// Small document: store as a plain value (zstd-compressed if worthwhile).
+			if err := putKey(b, []byte(key), packPlain(body)); err != nil {
 				return nil, err
 			}
 			continue
@@ -761,8 +823,7 @@ func (p *pod) putDocMany(args []interface{}) (interface{}, error) {
 		if len(keys) != len(offs) {
 			return nil, fmt.Errorf("put-doc-many expects one offset pair per key")
 		}
-		fields := make([]envField, 0, len(keys))
-		var out bytes.Buffer
+		items := make([]rawEnvField, 0, len(keys))
 		for i, k := range keys {
 			ks, _ := k.(string)
 			pair, _ := offs[i].([]interface{})
@@ -774,22 +835,9 @@ func (p *pod) putDocMany(args []interface{}) (interface{}, error) {
 			if off < 0 || ln < 0 || int(off+ln) > len(body) {
 				return nil, fmt.Errorf("put-doc-many field %q out of range", ks)
 			}
-			blob := body[int(off):int(off+ln)]
-			orig := len(blob)
-			c, flags, ok := compressField(blob)
-			if ok {
-				blob = c
-			}
-			fields = append(fields, envField{
-				key:     ks,
-				off:     uint32(out.Len()),
-				length:  uint32(len(blob)),
-				origLen: uint32(orig),
-				flags:   flags,
-			})
-			out.Write(blob)
+			items = append(items, rawEnvField{key: ks, blob: body[int(off):int(off+ln)]})
 		}
-		env, err := buildEnvelope(fields, out.Bytes())
+		env, err := encodeEnvelopeV2(items)
 		if err != nil {
 			return nil, err
 		}
@@ -839,43 +887,19 @@ func (p *pod) putField(args []interface{}) (interface{}, error) {
 	if v == nil {
 		return nil, fmt.Errorf("no such document: %s", key)
 	}
-	fields, body, ok := envelopeOf(v)
+	env, ok := envelopeOf(v)
 	if !ok {
 		return nil, fmt.Errorf("document is not an envelope: %s", key)
 	}
 	want := str(args, 3)
 	blob := []byte(str(args, 4))
-	orig := len(blob)
-	c, flags, ok := compressField(blob)
-	if ok {
-		blob = c
-	}
-
-	var out bytes.Buffer
-	found := false
-	for i := range fields {
-		f := &fields[i]
-		src := body[f.off : f.off+f.length]
-		if f.key == want {
-			src = blob
-			f.length = uint32(len(blob))
-			f.origLen = uint32(orig)
-			f.flags = flags
-			found = true
-		}
-		f.off = uint32(out.Len())
-		out.Write(src)
-	}
-	if !found {
-		return nil, fmt.Errorf("no such field: %s", want)
-	}
-	env, err := buildEnvelope(fields, out.Bytes())
+	out, _, _, err := env.updateField(want, blob, false)
 	if err != nil {
 		return nil, err
 	}
 	// The key already exists (the field was found in it), so the count is
 	// unchanged; putKey keeps every write on the same path.
-	return nil, putKey(b, []byte(key), env)
+	return nil, putKey(b, []byte(key), out)
 }
 
 // setField upserts one field of an envelope in place. The other blobs are
@@ -909,55 +933,21 @@ func (p *pod) setField(args []interface{}) (interface{}, error) {
 	if v == nil {
 		return []interface{}{"nodoc", ""}, nil
 	}
-	fields, body, ok := envelopeOf(v)
+	env, ok := envelopeOf(v)
 	if !ok {
-		return []interface{}{"plain", string(v)}, nil
+		return []interface{}{"plain", string(unpackPlain(v))}, nil
 	}
 	want := str(args, 3)
 	blob := []byte(str(args, 4))
-	orig := len(blob)
-	c, flags, ok := compressField(blob)
-	if ok {
-		blob = c
-	}
-
-	var out bytes.Buffer
-	found := false
-	for i := range fields {
-		f := &fields[i]
-		src := body[f.off : f.off+f.length]
-		if f.key == want {
-			src = blob
-			f.length = uint32(len(blob))
-			f.origLen = uint32(orig)
-			f.flags = flags
-			found = true
-		}
-		f.off = uint32(out.Len())
-		out.Write(src)
-	}
-	if !found {
-		// The header stores the field count and each key length as uint16.
-		// Checked here rather than left to buildEnvelope, so the caller gets a
-		// status it can fall back from instead of an error.
-		if len(fields) >= 0xFFFF || len(want) > 0xFFFF {
-			return []interface{}{"full", ""}, nil
-		}
-		fields = append(fields, envField{
-			key:     want,
-			off:     uint32(out.Len()),
-			length:  uint32(len(blob)),
-			origLen: uint32(orig),
-			flags:   flags,
-		})
-		out.Write(blob)
-	}
-	env, err := buildEnvelope(fields, out.Bytes())
+	out, found, full, err := env.updateField(want, blob, true)
 	if err != nil {
 		return nil, err
 	}
+	if full {
+		return []interface{}{"full", ""}, nil
+	}
 	p.markDirty(id)
-	if err := putKey(b, []byte(key), env); err != nil {
+	if err := putKey(b, []byte(key), out); err != nil {
 		return nil, err
 	}
 	if found {
@@ -988,35 +978,20 @@ func (p *pod) deleteField(args []interface{}) (interface{}, error) {
 	if v == nil {
 		return []interface{}{"nodoc", ""}, nil
 	}
-	fields, body, ok := envelopeOf(v)
+	env, ok := envelopeOf(v)
 	if !ok {
-		return []interface{}{"plain", string(v)}, nil
+		return []interface{}{"plain", string(unpackPlain(v))}, nil
 	}
 	want := str(args, 3)
-
-	var out bytes.Buffer
-	kept := make([]envField, 0, len(fields))
-	found := false
-	for i := range fields {
-		f := fields[i]
-		if f.key == want {
-			found = true
-			continue
-		}
-		src := body[f.off : f.off+f.length]
-		f.off = uint32(out.Len())
-		out.Write(src)
-		kept = append(kept, f)
+	out, found, err := env.removeField(want)
+	if err != nil {
+		return nil, err
 	}
 	if !found {
 		return []interface{}{"missing", ""}, nil
 	}
-	env, err := buildEnvelope(kept, out.Bytes())
-	if err != nil {
-		return nil, err
-	}
 	p.markDirty(id)
-	if err := putKey(b, []byte(key), env); err != nil {
+	if err := putKey(b, []byte(key), out); err != nil {
 		return nil, err
 	}
 	return []interface{}{"ok", ""}, nil
@@ -1045,16 +1020,16 @@ func getPathIn(tx *bolt.Tx, bucket string, args []interface{}) (interface{}, err
 	if v == nil {
 		return []interface{}{"nodoc", ""}, nil
 	}
-	fields, body, ok := envelopeOf(v)
+	env, ok := envelopeOf(v)
 	if !ok {
-		return []interface{}{"doc", string(v)}, nil
+		return []interface{}{"doc", string(unpackPlain(v))}, nil
 	}
 	want := str(args, 3)
-	for _, f := range fields {
+	for _, f := range env.fields {
 		if f.key != want {
 			continue
 		}
-		blob, err := fieldBytes(f, body)
+		blob, err := env.fieldBytes(f)
 		if err != nil {
 			return nil, err
 		}
@@ -1122,7 +1097,7 @@ func (p *pod) put(args []interface{}) (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	return nil, putKey(b, []byte(str(args, 2)), []byte(str(args, 3)))
+	return nil, putKey(b, []byte(str(args, 2)), packPlain([]byte(str(args, 3))))
 }
 
 // putMany writes [[key value] ...] in one round-trip. Bulk loads otherwise pay
@@ -1145,6 +1120,9 @@ func (p *pod) putMany(args []interface{}) (interface{}, error) {
 	if !ok {
 		return nil, fmt.Errorf("put-many expects a list of [key value] pairs")
 	}
+	if len(pairs) >= bulkFillMin {
+		b.FillPercent = bulkFillPercent
+	}
 	for _, pr := range pairs {
 		kv, ok := pr.([]interface{})
 		if !ok || len(kv) != 2 {
@@ -1155,7 +1133,7 @@ func (p *pod) putMany(args []interface{}) (interface{}, error) {
 		if !ok1 || !ok2 {
 			return nil, fmt.Errorf("put-many expects string keys and values")
 		}
-		if err := putKey(b, []byte(k), []byte(v)); err != nil {
+		if err := putKey(b, []byte(k), packPlain([]byte(v))); err != nil {
 			return nil, err
 		}
 	}
@@ -1258,18 +1236,18 @@ func appendJSONString(dst, s []byte) []byte {
 //	["doc","<transit json>"]        - a plain value
 //	["fields",[["key","blob"],...]] - an envelope
 func appendValueJSON(dst, v []byte) ([]byte, error) {
-	fields, body, ok := envelopeOf(v)
+	env, ok := envelopeOf(v)
 	if !ok {
 		dst = append(dst, `["doc",`...)
-		dst = appendJSONString(dst, v)
+		dst = appendJSONString(dst, unpackPlain(v))
 		return append(dst, ']'), nil
 	}
 	dst = append(dst, `["fields",[`...)
-	for i, f := range fields {
+	for i, f := range env.fields {
 		if i > 0 {
 			dst = append(dst, ',')
 		}
-		blob, err := fieldBytes(f, body)
+		blob, err := env.fieldBytes(f)
 		if err != nil {
 			return nil, err
 		}
@@ -1457,11 +1435,17 @@ func projectKeys(wants []string) (env [][]byte, plain [][]byte) {
 // Returns nil when the key has no in-map form, so the caller can send the
 // document whole instead of silently dropping the field.
 func plainKeyForm(w []byte) []byte {
-	const tagged = `["~#'",`
-	if len(w) <= len(tagged)+1 || !bytes.HasPrefix(w, []byte(tagged)) || !bytes.HasSuffix(w, []byte(`]`)) {
+	const taggedArr = `["~#'",`
+	const taggedObj = `{"~#'":`
+	var inner []byte
+	switch {
+	case len(w) > len(taggedArr)+1 && bytes.HasPrefix(w, []byte(taggedArr)) && w[len(w)-1] == ']':
+		inner = w[len(taggedArr) : len(w)-1]
+	case len(w) > len(taggedObj)+1 && bytes.HasPrefix(w, []byte(taggedObj)) && w[len(w)-1] == '}':
+		inner = w[len(taggedObj) : len(w)-1]
+	default:
 		return nil
 	}
-	inner := w[len(tagged) : len(w)-1]
 	// A quoted inner value is already the in-map text. The length test is
 	// `>= 2`, not `> 2`: the empty string key is exactly two quote characters.
 	if len(inner) >= 2 && inner[0] == '"' && inner[len(inner)-1] == '"' {
@@ -1487,11 +1471,77 @@ func plainKeyForm(w []byte) []byte {
 	return nil
 }
 
-// scanTransitMap walks a transit :json map, which is the ARRAY
-// ["^ ", k1, v1, k2, v2, ...] - not a JSON object. Keys are JSON strings.
+// scanTransitObject walks a transit :json-verbose map (`{k1:v1, k2:v2, ...}`).
+// Returns false for tagged values like `{"~#cmap":[...]}` or `{"~#'":...}`,
+// which are not string-keyed maps and must be returned whole.
+func scanTransitObject(v []byte, i int, fn func(key, val []byte)) bool {
+	i = skipJSONSpace(v, i+1)
+	if i >= len(v) {
+		return false
+	}
+	if v[i] == '}' {
+		return true
+	}
+	for {
+		if i >= len(v) || v[i] != '"' {
+			return false
+		}
+		keyStart := i + 1
+		i++
+		for i < len(v) {
+			switch v[i] {
+			case '\\':
+				i += 2
+			case '"':
+				goto objKeyDone
+			default:
+				i++
+			}
+		}
+		return false
+	objKeyDone:
+		key := v[keyStart:i]
+		// Transit tagged objects (`{"~#cmap":...}`, `{"~#'":...}`, `{"~#set":...}`)
+		// are encoded as single-key JSON objects starting with "~#".
+		if len(key) >= 2 && key[0] == '~' && key[1] == '#' {
+			return false
+		}
+		i = skipJSONSpace(v, i+1)
+		if i >= len(v) || v[i] != ':' {
+			return false
+		}
+		i = skipJSONSpace(v, i+1)
+		valStart := i
+		var ok bool
+		if i, ok = skipJSONValue(v, i); !ok {
+			return false
+		}
+		fn(key, v[valStart:i])
+		i = skipJSONSpace(v, i)
+		if i >= len(v) {
+			return false
+		}
+		if v[i] == '}' {
+			return true
+		}
+		if v[i] != ',' {
+			return false
+		}
+		i = skipJSONSpace(v, i+1)
+	}
+}
+
+// scanTransitMap walks either a transit :json-verbose map (`{k1:v1,...}`) or
+// a legacy transit :json map (`["^ ",k1,v1,...]`). Keys are JSON strings.
 func scanTransitMap(v []byte, fn func(key, val []byte)) bool {
 	i := skipJSONSpace(v, 0)
-	if i >= len(v) || v[i] != '[' {
+	if i >= len(v) {
+		return false
+	}
+	if v[i] == '{' {
+		return scanTransitObject(v, i, fn)
+	}
+	if v[i] != '[' {
 		return false
 	}
 	i = skipJSONSpace(v, i+1)
@@ -1571,9 +1621,7 @@ func scanTransitMap(v []byte, fn func(key, val []byte)) bool {
 // encoding on its own: the writer disables transit's cache, so no value
 // carries a `"^N"` reference into a neighbouring field.
 func projectPlainJSON(dst, v []byte, wants []string, wantB [][]byte) ([]byte, bool) {
-	// A transit :json map is ["^ ",k,v,...], an ARRAY. This used to require
-	// '{', the :json-verbose shape, so it never fired on a real document.
-	if len(v) == 0 || v[0] != '[' {
+	if len(v) == 0 || (v[0] != '{' && v[0] != '[') {
 		return dst, false
 	}
 	// A key with no in-map form cannot be matched, and skipping it would
@@ -1583,6 +1631,7 @@ func projectPlainJSON(dst, v []byte, wants []string, wantB [][]byte) ([]byte, bo
 			return dst, false
 		}
 	}
+	origLen := len(dst)
 	dst = append(dst, `["fields",[`...)
 	first := true
 	ok := scanTransitMap(v, func(key, val []byte) {
@@ -1606,7 +1655,7 @@ func projectPlainJSON(dst, v []byte, wants []string, wantB [][]byte) ([]byte, bo
 		}
 	})
 	if !ok {
-		return dst, false
+		return dst[:origLen], false
 	}
 	return append(dst, ']', ']'), true
 }
@@ -1615,25 +1664,26 @@ func projectPlainJSON(dst, v []byte, wants []string, wantB [][]byte) ([]byte, bo
 // in the order they were asked for. A missing key is skipped, as projectValue
 // does.
 func appendProjectedJSON(dst, v []byte, wants []string, wantB, plainB [][]byte, projectPlain bool) ([]byte, error) {
-	fields, body, isEnv := envelopeOf(v)
+	env, isEnv := envelopeOf(v)
 	if !isEnv {
+		plain := unpackPlain(v)
 		if projectPlain {
-			if out, ok := projectPlainJSON(dst, v, wants, plainB); ok {
+			if out, ok := projectPlainJSON(dst, plain, wants, plainB); ok {
 				return out, nil
 			}
 		}
 		dst = append(dst, `["doc",`...)
-		dst = appendJSONString(dst, v)
+		dst = appendJSONString(dst, plain)
 		return append(dst, ']'), nil
 	}
 	dst = append(dst, `["fields",[`...)
 	first := true
 	for _, w := range wants {
-		for _, f := range fields {
+		for _, f := range env.fields {
 			if f.key != w {
 				continue
 			}
-			blob, err := fieldBytes(f, body)
+			blob, err := env.fieldBytes(f)
 			if err != nil {
 				return nil, err
 			}
@@ -1672,6 +1722,7 @@ func scanIn(tx *bolt.Tx, bucket string, args []interface{}) (interface{}, error)
 	from, to := optStr(args, 2), optStr(args, 4)
 	fromExcl, toExcl := flag(args, 3), flag(args, 5)
 	limit := num(args, 6)
+	reverse := flag(args, 7)
 
 	// Bounds are compared as bytes: `string(k)` per iteration would allocate
 	// once per document just to throw it away.
@@ -1680,35 +1731,74 @@ func scanIn(tx *bolt.Tx, bucket string, args []interface{}) (interface{}, error)
 	n := 0
 	c := b.Cursor()
 	var k, v []byte
-	if from != nil {
-		k, v = c.Seek(from)
-		if fromExcl && k != nil && bytes.Equal(k, from) {
-			k, v = c.Next()
-		}
-	} else {
-		k, v = c.First()
-	}
-	for ; k != nil; k, v = c.Next() {
+	if reverse {
 		if to != nil {
-			cmp := bytes.Compare(k, to)
-			if cmp > 0 || (toExcl && cmp == 0) {
+			k, v = c.Seek(to)
+			if k == nil {
+				k, v = c.Last()
+			} else {
+				cmp := bytes.Compare(k, to)
+				if cmp > 0 || (toExcl && cmp == 0) {
+					k, v = c.Prev()
+				}
+			}
+		} else {
+			k, v = c.Last()
+		}
+		for ; k != nil; k, v = c.Prev() {
+			if from != nil {
+				cmp := bytes.Compare(k, from)
+				if cmp < 0 || (fromExcl && cmp == 0) {
+					break
+				}
+			}
+			if n > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '[')
+			buf = appendJSONString(buf, k)
+			buf = append(buf, ',')
+			var err error
+			if buf, err = appendValueJSON(buf, v); err != nil {
+				return nil, err
+			}
+			buf = append(buf, ']')
+			n++
+			if limit > 0 && n >= limit {
 				break
 			}
 		}
-		if n > 0 {
+	} else {
+		if from != nil {
+			k, v = c.Seek(from)
+			if fromExcl && k != nil && bytes.Equal(k, from) {
+				k, v = c.Next()
+			}
+		} else {
+			k, v = c.First()
+		}
+		for ; k != nil; k, v = c.Next() {
+			if to != nil {
+				cmp := bytes.Compare(k, to)
+				if cmp > 0 || (toExcl && cmp == 0) {
+					break
+				}
+			}
+			if n > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '[')
+			buf = appendJSONString(buf, k)
 			buf = append(buf, ',')
-		}
-		buf = append(buf, '[')
-		buf = appendJSONString(buf, k)
-		buf = append(buf, ',')
-		var err error
-		if buf, err = appendValueJSON(buf, v); err != nil {
-			return nil, err
-		}
-		buf = append(buf, ']')
-		n++
-		if limit > 0 && n >= limit {
-			break
+			var err error
+			if buf, err = appendValueJSON(buf, v); err != nil {
+				return nil, err
+			}
+			buf = append(buf, ']')
+			n++
+			if limit > 0 && n >= limit {
+				break
+			}
 		}
 	}
 	buf = append(buf, ']')
@@ -1719,7 +1809,7 @@ func scanIn(tx *bolt.Tx, bucket string, args []interface{}) (interface{}, error)
 // requested fields, so scanning multi-MB documents doesn't transfer fields
 // nobody asked for.
 //
-//	args: tx bucket from from-exclusive? to to-exclusive? limit paths
+//	args: tx bucket from from-exclusive? to to-exclusive? limit paths [project-plain?] [reverse?]
 func (p *pod) scanPaths(args []interface{}) (interface{}, error) {
 	bucket := str(args, 1)
 	return p.withTx(str(args, 0), func(tx *bolt.Tx) (interface{}, error) {
@@ -1754,41 +1844,81 @@ func scanPathsIn(tx *bolt.Tx, bucket string, args []interface{}) (interface{}, e
 	if len(args) > 8 {
 		projectPlain = flag(args, 8)
 	}
+	reverse := flag(args, 9)
 
 	buf := make([]byte, 0, 4096)
 	buf = append(buf, '[')
 	n := 0
 	c := b.Cursor()
 	var k, v []byte
-	if from != nil {
-		k, v = c.Seek(from)
-		if fromExcl && k != nil && bytes.Equal(k, from) {
-			k, v = c.Next()
-		}
-	} else {
-		k, v = c.First()
-	}
-	for ; k != nil; k, v = c.Next() {
+	if reverse {
 		if to != nil {
-			cmp := bytes.Compare(k, to)
-			if cmp > 0 || (toExcl && cmp == 0) {
+			k, v = c.Seek(to)
+			if k == nil {
+				k, v = c.Last()
+			} else {
+				cmp := bytes.Compare(k, to)
+				if cmp > 0 || (toExcl && cmp == 0) {
+					k, v = c.Prev()
+				}
+			}
+		} else {
+			k, v = c.Last()
+		}
+		for ; k != nil; k, v = c.Prev() {
+			if from != nil {
+				cmp := bytes.Compare(k, from)
+				if cmp < 0 || (fromExcl && cmp == 0) {
+					break
+				}
+			}
+			if n > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '[')
+			buf = appendJSONString(buf, k)
+			buf = append(buf, ',')
+			var err error
+			if buf, err = appendProjectedJSON(buf, v, keys, wantB, plainB, projectPlain); err != nil {
+				return nil, err
+			}
+			buf = append(buf, ']')
+			n++
+			if limit > 0 && n >= limit {
 				break
 			}
 		}
-		if n > 0 {
+	} else {
+		if from != nil {
+			k, v = c.Seek(from)
+			if fromExcl && k != nil && bytes.Equal(k, from) {
+				k, v = c.Next()
+			}
+		} else {
+			k, v = c.First()
+		}
+		for ; k != nil; k, v = c.Next() {
+			if to != nil {
+				cmp := bytes.Compare(k, to)
+				if cmp > 0 || (toExcl && cmp == 0) {
+					break
+				}
+			}
+			if n > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '[')
+			buf = appendJSONString(buf, k)
 			buf = append(buf, ',')
-		}
-		buf = append(buf, '[')
-		buf = appendJSONString(buf, k)
-		buf = append(buf, ',')
-		var err error
-		if buf, err = appendProjectedJSON(buf, v, keys, wantB, plainB, projectPlain); err != nil {
-			return nil, err
-		}
-		buf = append(buf, ']')
-		n++
-		if limit > 0 && n >= limit {
-			break
+			var err error
+			if buf, err = appendProjectedJSON(buf, v, keys, wantB, plainB, projectPlain); err != nil {
+				return nil, err
+			}
+			buf = append(buf, ']')
+			n++
+			if limit > 0 && n >= limit {
+				break
+			}
 		}
 	}
 	buf = append(buf, ']')
@@ -1879,7 +2009,10 @@ func (p *pod) stats(args []interface{}) (interface{}, error) {
 	// grew into but never allocated (bbolt doubles the file, so the tail past
 	// the allocation high-water mark is dead weight). Live pages are what is
 	// allocated minus what is free; everything else is reclaimable.
-	pageSize := int64(os.Getpagesize())
+	pageSize := int64(db.Info().PageSize)
+	if pageSize <= 0 {
+		pageSize = int64(os.Getpagesize())
+	}
 	total := fileSize(db.Path()) / pageSize
 	allocated := used / pageSize
 	free := int64(s.FreePageN + s.PendingPageN)
@@ -1951,14 +2084,26 @@ func (p *pod) compact(args []interface{}) (interface{}, error) {
 	tmp := path + ".compact"
 	_ = os.Remove(tmp)
 
-	dst, err := bolt.Open(tmp, 0600, nil)
+	dst, err := bolt.Open(tmp, 0600, &bolt.Options{PageSize: defaultPageSize})
 	if err != nil {
 		return nil, err
 	}
+	// Small AllocSize prevents bbolt from appending up to 16 MiB of unused
+	// zero tail at the end of a freshly compacted database. NoSync avoids
+	// fsyncing intermediate work; we sync once explicitly before the swap.
+	dst.AllocSize = compactAllocSize
+	dst.NoSync = true
 	if err := bolt.Compact(dst, db, 0); err != nil {
 		_ = dst.Close()
 		_ = os.Remove(tmp)
 		return nil, err
+	}
+	if !db.NoSync {
+		if err := dst.Sync(); err != nil {
+			_ = dst.Close()
+			_ = os.Remove(tmp)
+			return nil, err
+		}
 	}
 	if err := dst.Close(); err != nil {
 		_ = os.Remove(tmp)
@@ -1986,11 +2131,12 @@ func (p *pod) compact(args []interface{}) (interface{}, error) {
 	if err := os.Rename(tmp, path); err != nil {
 		return nil, err
 	}
-	ndb, err := bolt.Open(path, 0600, &bolt.Options{Timeout: 2 * time.Second})
+	ndb, err := bolt.Open(path, 0600, &bolt.Options{Timeout: 2 * time.Second, PageSize: defaultPageSize})
 	if err != nil {
 		return nil, err
 	}
 	ndb.NoSync = noSync
+	ndb.AllocSize = defaultAllocSize
 	ref.db = ndb
 	for h, d := range p.dbs {
 		if d == db {
@@ -2025,6 +2171,8 @@ func (p *pod) invoke(name string, args []interface{}) (interface{}, error) {
 		return p.get(args)
 	case "get-many":
 		return p.getMany(args)
+	case "get-many-paths":
+		return p.getManyPaths(args)
 	case "get-path":
 		return p.getPath(args)
 	case "raw-size":

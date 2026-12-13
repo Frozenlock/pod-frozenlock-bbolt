@@ -12,7 +12,7 @@ sorting and projection are the caller's business, built on top of `scan`.
 
 ```clojure
 (require '[babashka.pods :as pods])
-(pods/load-pod 'frozenlock/bbolt "0.1.0")
+(pods/load-pod 'frozenlock/bbolt "0.1.4")
 
 (require '[pod.frozenlock.bbolt :as b])
 ```
@@ -20,7 +20,7 @@ sorting and projection are the caller's business, built on top of `scan`.
 Or declare it in `bb.edn` and just `require` the namespace:
 
 ```clojure
-{:pods {frozenlock/bbolt {:version "0.1.0"}}}
+{:pods {frozenlock/bbolt {:version "0.1.4"}}}
 ```
 
 ## Namespace
@@ -44,18 +44,21 @@ and `begin-read` return the transaction id.
 | `rollback` | `tx` | `nil` |
 | `get` | `tx`, `bucket`, `key` | `[kind payload]` or `nil` |
 | `get-many` | `tx`, `bucket`, `keys` | `[[key [kind payload]] ...]` |
+| `get-many-paths` | `tx`, `bucket`, `keys`, `paths`, `[project-plain?]` | `[[key [kind payload]] ...]` |
 | `get-path` | `tx`, `bucket`, `key`, `field-key` | `[kind payload]` |
-| `get-paths` | `tx`, `bucket`, `key`, `field-keys` | `[kind payload]` or a projected map |
+| `get-paths` | `tx`, `bucket`, `key`, `field-keys` | `[kind payload]` |
 | `raw-size` | `tx`, `bucket`, `key` | stored byte length |
 | `put` | `tx`, `bucket`, `key`, `value` | `nil` |
 | `put-many` | `tx`, `bucket`, `pairs` | `nil` |
 | `put-field` | `tx`, `bucket`, `key`, `field-key`, `blob` | `nil` |
+| `set-field` | `tx`, `bucket`, `key`, `field-key`, `blob` | `[status payload]` |
+| `delete-field` | `tx`, `bucket`, `key`, `field-key` | `[status payload]` |
 | `put-doc` | `tx`, `bucket`, `key`, `keys`, `offsets`, `body` | `nil` |
 | `put-doc-many` | `tx`, `bucket`, `[[key keys offsets body] ...]` | `nil` |
 | `delete` | `tx`, `bucket`, `key` | `nil` |
 | `delete-many` | `tx`, `bucket`, `keys` | `nil` |
-| `scan` | `tx`, `bucket`, `from`, `from-excl?`, `to`, `to-excl?`, `limit` | `[[key [kind payload]] ...]` |
-| `scan-paths` | `tx`, `bucket`, `from`, `from-excl?`, `to`, `to-excl?`, `limit`, `paths`, `project-plain?` | `[[key [kind payload]] ...]` or projected maps |
+| `scan` | `tx`, `bucket`, `from`, `from-excl?`, `to`, `to-excl?`, `limit`, `[reverse?]` | `[[key [kind payload]] ...]` |
+| `scan-paths` | `tx`, `bucket`, `from`, `from-excl?`, `to`, `to-excl?`, `limit`, `paths`, `[project-plain?]`, `[reverse?]` | `[[key [kind payload]] ...]` |
 | `buckets` | `tx` | bucket names |
 | `create-bucket` | `tx`, `bucket` | `nil` |
 | `delete-bucket` | `tx`, `bucket` | `nil` |
@@ -124,28 +127,36 @@ write path.
 ## Transactions
 
 `begin` takes bbolt's single writer slot and blocks until it is free; `begin-read`
-takes a read-only snapshot and never blocks. A transaction must be committed or
-rolled back — an abandoned writer transaction blocks every later writer.
+takes a read-only snapshot and never blocks. Clients may also use lazy
+client-named transaction ids (`handle:N` for a write tx, `handle:rN` for a
+lock-free read-only tx) which begin on first operation to save a round-trip. A
+transaction must be committed or rolled back — an abandoned writer transaction
+blocks every later writer.
 
-## Document envelopes
+## Document envelopes & compression
 
-A value is either plain transit JSON (small documents) or an **envelope**: a
-byte-offset header followed by independently compressed field blobs.
+A stored value is one of:
+
+- **Plain value** (small documents `< 128 B` or incompressible), stored raw.
+- **`PBZ1` compressed plain value** (`>= 128 B` plain values): `"PBZ1" [uvarint origLen] [zstd bytes]` when zstd shrinks the payload.
+- **`PBB2` envelope** (current format): compact varint header with implicit sequential offsets, a shared zstd-compressed block for small fields (`< 256 B`), independently compressed large fields (`>= 256 B`), and raw binary storage (`envFlagBinary`) for Transit `byte[]` fields (`"\"~b<base64>\""`) to avoid Base64's `+33%` size inflation.
 
 ```
-envelope := "PBB1" [u32be headerLen] [header] [blobs...]
-header   := [u16 count] count * {[u16 keyLen] [key] [u32 off] [u32 len] [u32 origLen] [u8 flags]}
+envelope := "PBB2" [uvarint headerLen] [header] [smallComp] [body...]
+header   := [uvarint count] [uvarint smallCompLen] ([u8 smallCodec] if smallCompLen > 0)
+            count * { [uvarint keyLen] [key] [u8 flags] [uvarint len] ([uvarint origLen] if flate) }
 ```
 
-`off` is relative to the start of the blob area; `key` is the transit-encoded
-map key. Envelopes written under the earlier `DRS1` marker still decode.
+Envelopes written under the earlier `PBB1` and `DRS1` markers still decode
+transparently (and upgrade to `PBB2` on mutation).
 
-A value is only treated as an envelope when its header parses. `put` stores
-opaque strings, so a plain value that happens to start with `PBB1` is returned
-unchanged rather than being misread. Each blob is compressed when that helps: **zstd** at
-`SpeedBetterCompression` first, falling back to **flate** when zstd stores the
-input raw, which it does for incompressible data while flate still finds
-structure in a low-entropy alphabet such as base64 or hex.
+A value is only treated as an envelope or `PBZ1` when its header parses. `put`
+stores opaque strings, so a plain value that happens to start with `PBB2`,
+`PBB1`, `DRS1`, or `PBZ1` is returned unchanged rather than being misread. Each
+large field is compressed when that helps: **zstd** at
+`SpeedBetterCompression` (`WithSingleSegment(true)`) first, falling back to
+**flate** when zstd stores the input raw. New and compacted databases use `8 KiB`
+pages (`64 KiB` `AllocSize` during `compact`, `1 MiB` on normal opens).
 
 The envelope is what makes multi-MB documents cheap to read:
 
