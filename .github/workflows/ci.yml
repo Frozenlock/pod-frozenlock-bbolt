@@ -57,9 +57,9 @@ jobs:
                       https://api.github.com/repos/babashka/babashka/releases/latest \
                     | grep -o '"tag_name": *"v[^"]*"' | grep -o '[0-9][^"]*')
           echo "babashka $version (windows-amd64)"
-          curl -sL -o bb.zip \
+          curl -sfL -o bb.zip \
             "https://github.com/babashka/babashka/releases/download/v${version}/babashka-${version}-windows-amd64.zip"
-          unzip -q bb.zip -d bb
+          powershell.exe -NoProfile -Command "Expand-Archive -Force -Path bb.zip -DestinationPath bb"
           echo "$PWD/bb" >> "$GITHUB_PATH"
 
       # Formatting is a build failure, not a nit. Once is enough.
